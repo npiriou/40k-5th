@@ -24,12 +24,12 @@ import {
   modelBallisticSkill,
   modelWeaponSkill,
   normalizeEngagementState,
-  modelRangedWeapon,
   moveUnit,
   nextActivePlayerId,
   resetUnitForTurn,
   roll2D6,
   rollD6,
+  shootingWeaponForModel,
   minModelEdgeDistance,
   modelEdgeDistanceToUnit,
   shotCountForModel,
@@ -238,6 +238,188 @@ function destroyUnit(state: GameState, events: Event[], unitId: string): void {
     removedModelIds,
     method: "nearest_to_source"
   });
+}
+
+function isVehicleUnit(unit: UnitState): boolean {
+  return Boolean(unit.vehicleArmor && unit.vehicleState);
+}
+
+function destroyedRangedWeaponProfile(previousId: string): UnitState["weapon"] {
+  return {
+    id: `destroyed_${previousId}`,
+    range: 0,
+    strength: 0,
+    ap: 0,
+    type: "assault",
+    shots: 0
+  };
+}
+
+function applyWeaponDestroyedToVehicle(unit: UnitState, weaponId: string): UnitState {
+  let next = unit;
+  if (next.weapon.id === weaponId) {
+    next = {
+      ...next,
+      weapon: destroyedRangedWeaponProfile(next.weapon.id)
+    };
+  }
+
+  const modelWithMeleeIndex = next.models.findIndex((model) => model.meleeWeapon?.id === weaponId);
+  if (modelWithMeleeIndex >= 0) {
+    next = {
+      ...next,
+      models: next.models.map((model, index) =>
+        index === modelWithMeleeIndex ? (() => {
+          const { meleeWeapon: _removed, ...rest } = model;
+          return rest;
+        })() : model
+      )
+    };
+  }
+
+  return next;
+}
+
+function applyResolvedVehicleDamage(
+  state: GameState,
+  events: Event[],
+  attackerId: string,
+  targetId: string,
+  hitKind: "glancing" | "penetrating",
+  roll: number,
+  modifier: number,
+  modifiedRoll: number
+): "shaken" | "stunned" | "weapon_destroyed" | "immobilized" | "wrecked" | "explodes" {
+  const initialTarget = state.units[targetId];
+  if (!initialTarget || !initialTarget.vehicleState) {
+    return "shaken";
+  }
+  let target: UnitState = initialTarget;
+
+  const requested: "shaken" | "stunned" | "weapon_destroyed" | "immobilized" | "wrecked" | "explodes" =
+    modifiedRoll <= 1
+      ? "shaken"
+      : modifiedRoll === 2
+        ? "stunned"
+        : modifiedRoll === 3
+          ? "weapon_destroyed"
+          : modifiedRoll === 4
+            ? "immobilized"
+            : modifiedRoll === 5
+              ? "wrecked"
+              : "explodes";
+
+  let resolved: "shaken" | "stunned" | "weapon_destroyed" | "immobilized" | "wrecked" | "explodes" = requested;
+  while (true) {
+    if (!target.vehicleState) {
+      resolved = "wrecked";
+      break;
+    }
+    if (resolved === "weapon_destroyed") {
+      if (target.vehicleState.weapons.length > 0) {
+        // TODO: rule_id=M5_VEHICLE_WEAPON_CHOICE source_reference=BRB v5 assumption=weapon destroyed removes the first remaining vehicle weapon deterministically expected_future_behavior=allow attacker-selected weapon destruction.
+        const weaponId = target.vehicleState.weapons[0] ?? "unknown_weapon";
+        target = applyWeaponDestroyedToVehicle(target, weaponId);
+        const vehicleState = target.vehicleState;
+        if (!vehicleState) {
+          resolved = "wrecked";
+          break;
+        }
+        target = {
+          ...target,
+          vehicleState: {
+            ...vehicleState,
+            weapons: vehicleState.weapons.filter((id) => id !== weaponId)
+          }
+        };
+        events.push({
+          type: "VehicleWeaponDestroyed",
+          targetId,
+          weaponId
+        });
+        break;
+      }
+      resolved = "immobilized";
+      continue;
+    }
+    if (resolved === "immobilized") {
+      if (!target.vehicleState.immobilized) {
+        target = {
+          ...target,
+          vehicleState: {
+            ...target.vehicleState,
+            immobilized: true
+          }
+        };
+        break;
+      }
+      if (target.vehicleState.weapons.length > 0) {
+        resolved = "weapon_destroyed";
+        continue;
+      }
+      resolved = "wrecked";
+      continue;
+    }
+    if (resolved === "shaken") {
+      target = {
+        ...target,
+        vehicleState: {
+          ...target.vehicleState,
+          shaken: true
+        }
+      };
+      break;
+    }
+    if (resolved === "stunned") {
+      target = {
+        ...target,
+        vehicleState: {
+          ...target.vehicleState,
+          stunned: true
+        }
+      };
+      break;
+    }
+    if (resolved === "wrecked" || resolved === "explodes") {
+      break;
+    }
+  }
+
+  state.units[targetId] = target;
+
+  if (resolved === "wrecked" || resolved === "explodes") {
+    destroyUnit(state, events, targetId);
+    const destroyedTarget = state.units[targetId];
+    if (destroyedTarget?.vehicleState) {
+      state.units[targetId] = {
+        ...destroyedTarget,
+        vehicleState: {
+          ...destroyedTarget.vehicleState,
+          destroyedMode: resolved
+        }
+      };
+    }
+  }
+
+  events.push({
+    type: "VehicleDamageResolved",
+    attackerId,
+    targetId,
+    hitKind,
+    roll,
+    modifier,
+    modifiedRoll,
+    result: resolved
+  });
+  return resolved;
+}
+
+function shootingArmorForVehicleTarget(_attacker: UnitState, target: UnitState): { armorValue: number; facing: "front" | "side" | "rear" } {
+  // TODO: rule_id=M5_VEHICLE_FACING_FOR_SHOOTING source_reference=BRB v5 assumption=shooting uses front armor until per-vehicle facing/orientation is tracked expected_future_behavior=derive facing from attacker line and target orientation.
+  return {
+    armorValue: target.vehicleArmor?.front ?? 10,
+    facing: "front"
+  };
 }
 
 function modelEdgeDistanceBetween(a: ModelState, b: ModelState): number {
@@ -1029,7 +1211,16 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
 
     const clampedTo = clampMoveDistance(unit.pos, action.to, MOVE_DISTANCE_CAP_INCHES);
     const movedDistance = distance(unit.pos, clampedTo);
-    nextState.units[action.unitId] = moveUnit(unit, clampedTo);
+    const movedUnit = moveUnit(unit, clampedTo);
+    nextState.units[action.unitId] = unit.vehicleState
+      ? {
+          ...movedUnit,
+          vehicleState: {
+            ...unit.vehicleState,
+            movedInPreviousMovementPhase: movedDistance
+          }
+        }
+      : movedUnit;
     nextState.rngState = rng.getState();
 
     events.push({ type: "DistanceMeasured", unitId: action.unitId, from: { ...unit.pos }, to: clampedTo, distance: movedDistance });
@@ -1100,7 +1291,15 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         hasMoved: true,
         hasRun: true,
         hasShot: true
-      }
+      },
+      ...(unit.vehicleState
+        ? {
+            vehicleState: {
+              ...unit.vehicleState,
+              movedInPreviousMovementPhase: movedDistance
+            }
+          }
+        : {})
     };
     nextState.pendingAdvance = null;
     nextState.rngState = rng.getState();
@@ -1168,7 +1367,6 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     const pair = closestModelPair(attacker, target);
     const dist = minModelEdgeDistance(attacker, target);
     const coverSave = targetCoverSave(nextState, target);
-    const weaponIds = new Set(activeModels(attacker).map((model) => modelRangedWeapon(attacker, model).id));
     const targetModels = activeModels(target);
     const nearestTargetTo = (origin: { x: number; y: number }) =>
       targetModels
@@ -1181,11 +1379,16 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
           }
           return a.id.localeCompare(b.id);
         })[0]?.pos ?? target.pos;
-    const projectiles: Array<{ origin: { x: number; y: number }; target: { x: number; y: number } }> = [];
-    for (const model of activeModels(attacker)) {
-      const weapon = modelRangedWeapon(attacker, model);
+    const shotSelections = activeModels(attacker).map((model) => {
       const perModelDistance = modelEdgeDistanceToUnit(model, target);
-      const perModelShots = shotCountForModel(attacker, model, perModelDistance);
+      const weapon = shootingWeaponForModel(attacker, model, perModelDistance);
+      const shots = shotCountForModel(attacker, model, perModelDistance);
+      return { model, weapon, shots };
+    });
+    const weaponIds = new Set(shotSelections.filter((selection) => selection.shots > 0).map((selection) => selection.weapon.id));
+    const projectiles: Array<{ origin: { x: number; y: number }; target: { x: number; y: number } }> = [];
+    for (const selection of shotSelections) {
+      const { model, weapon, shots: perModelShots } = selection;
       let targetPoint = nearestTargetTo(model.pos);
       if (weapon.template?.kind === "flame") {
         const flame = flameTemplateResolution(model.pos, target, weapon.range, weapon.template.radius);
@@ -1251,8 +1454,8 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     const hitThreshold = toHitThreshold(attacker.ballisticSkill);
     const shotSources: Array<{ weapon: UnitState["weapon"]; threshold: number; ballisticSkill: number; origin: { x: number; y: number } }> = [];
     for (const model of activeModels(attacker)) {
-      const weapon = modelRangedWeapon(attacker, model);
       const perModelDistance = modelEdgeDistanceToUnit(model, target);
+      const weapon = shootingWeaponForModel(attacker, model, perModelDistance);
       const perModelShots = shotCountForModel(attacker, model, perModelDistance);
       const ballisticSkill = modelBallisticSkill(attacker, model);
       const threshold = toHitThreshold(ballisticSkill);
@@ -1329,9 +1532,177 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     }
     const hits = hitWounds.length;
 
-    const woundNeed = hits > 0 ? woundThreshold(hitWounds[0]?.strength ?? attacker.weapon.strength, target.toughness) : woundThreshold(attacker.weapon.strength, target.toughness);
+    const isVehicleTarget = isVehicleUnit(target);
+    if (isVehicleTarget) {
+      const armorContext = shootingArmorForVehicleTarget(attacker, target);
+      const penetrationRolls = rollD6(rng, hits);
+      const damagingHits: Array<{ kind: "glancing" | "penetrating"; ap: number }> = [];
+      let glancingHits = 0;
+      let penetratingHits = 0;
+      for (let i = 0; i < penetrationRolls.length; i += 1) {
+        const penRoll = penetrationRolls[i] ?? 0;
+        const hit = hitWounds[i];
+        if (!hit) {
+          continue;
+        }
+        const totalPen = penRoll + hit.strength;
+        if (totalPen === armorContext.armorValue) {
+          glancingHits += 1;
+          damagingHits.push({ kind: "glancing", ap: hit.ap });
+        } else if (totalPen > armorContext.armorValue) {
+          penetratingHits += 1;
+          damagingHits.push({ kind: "penetrating", ap: hit.ap });
+        }
+      }
+
+      const coverSave = pending.targetInCover ? targetCoverSave(nextState, target) : null;
+      const saveRolls: number[] = [];
+      let saveSuccesses = 0;
+      let failedSaves = 0;
+      const unsavedHits: Array<{ kind: "glancing" | "penetrating"; ap: number }> = [];
+      for (const damageHit of damagingHits) {
+        if (coverSave === null) {
+          failedSaves += 1;
+          unsavedHits.push(damageHit);
+          continue;
+        }
+        const saveRoll = (rng.nextU32() % 6) + 1;
+        saveRolls.push(saveRoll);
+        if (saveRoll >= coverSave) {
+          saveSuccesses += 1;
+        } else {
+          failedSaves += 1;
+          unsavedHits.push(damageHit);
+        }
+      }
+
+      const damageRolls = rollD6(rng, unsavedHits.length);
+      const beforeModels = target.modelsRemaining;
+      const targetVehicleState = target.vehicleState;
+      for (let i = 0; i < damageRolls.length; i += 1) {
+        const hit = unsavedHits[i];
+        const rawRoll = damageRolls[i];
+        if (!hit || rawRoll === undefined) {
+          continue;
+        }
+        const modifier =
+          (hit.kind === "glancing" ? -2 : 0) +
+          (hit.ap === 1 ? 1 : 0) +
+          (targetVehicleState?.openTopped ? 1 : 0);
+        const modifiedRoll = Math.max(1, Math.min(6, rawRoll + modifier));
+        applyResolvedVehicleDamage(nextState, events, attacker.id, target.id, hit.kind, rawRoll, modifier, modifiedRoll);
+        if ((nextState.units[target.id]?.modelsRemaining ?? 0) <= 0) {
+          break;
+        }
+      }
+      const afterModels = nextState.units[target.id]?.modelsRemaining ?? 0;
+      const removedModels = Math.max(0, beforeModels - afterModels);
+
+      nextState.units[attacker.id] = {
+        ...attacker,
+        status: {
+          ...attacker.status,
+          hasShot: true,
+          firedRapidFire: attacker.status.firedRapidFire || firedRapidFire
+        }
+      };
+      nextState.pendingShooting = null;
+      nextState.rngState = rng.getState();
+
+      events.push({
+        type: "DiceRolled",
+        stage: "to_hit",
+        attackerId: attacker.id,
+        targetId: target.id,
+        rolls: toHitRolls,
+        threshold: hitThreshold
+      });
+      events.push({
+        type: "ToHitResolved",
+        attackerId: attacker.id,
+        targetId: target.id,
+        shots,
+        hits,
+        threshold: hitThreshold
+      });
+      events.push({
+        type: "DiceRolled",
+        stage: "armor_penetration",
+        attackerId: attacker.id,
+        targetId: target.id,
+        rolls: penetrationRolls,
+        threshold: armorContext.armorValue
+      });
+      events.push({
+        type: "VehicleHitResolved",
+        attackerId: attacker.id,
+        targetId: target.id,
+        hits,
+        glancingHits,
+        penetratingHits,
+        armorValue: armorContext.armorValue,
+        facing: armorContext.facing
+      });
+      events.push({
+        type: "ToWoundResolved",
+        attackerId: attacker.id,
+        targetId: target.id,
+        hits,
+        wounds: damagingHits.length,
+        threshold: armorContext.armorValue
+      });
+      if (saveRolls.length > 0 && coverSave !== null) {
+        events.push({
+          type: "DiceRolled",
+          stage: "saves",
+          attackerId: attacker.id,
+          targetId: target.id,
+          rolls: saveRolls,
+          threshold: coverSave
+        });
+      }
+      events.push({
+        type: "SavesResolved",
+        attackerId: attacker.id,
+        targetId: target.id,
+        saveType: "cover",
+        threshold: coverSave ?? 7,
+        successes: saveSuccesses,
+        failed: failedSaves
+      });
+      if (damageRolls.length > 0) {
+        events.push({
+          type: "DiceRolled",
+          stage: "vehicle_damage",
+          attackerId: attacker.id,
+          targetId: target.id,
+          rolls: damageRolls,
+          threshold: 4
+        });
+      }
+      events.push({
+        type: "CasualtiesApplied",
+        targetId: target.id,
+        beforeModels,
+        removed: removedModels,
+        afterModels
+      });
+      events.push({
+        type: "ModelCasualtiesAllocated",
+        targetId: target.id,
+        removedModelIds: removedModels > 0 ? target.models.map((model) => model.id) : [],
+        method: "nearest_to_source"
+      });
+      pushCoherencyEvent(events, nextState.units[target.id]);
+      return { nextState, events };
+    }
+
+    const woundNeed =
+      hits > 0
+        ? woundThreshold(hitWounds[0]?.strength ?? attacker.weapon.strength, target.toughness)
+        : woundThreshold(attacker.weapon.strength, target.toughness);
     const toWoundRolls = rollD6(rng, hits);
-    const woundResults: Array<{ ap: number }> = [];
+    const woundResults: Array<{ ap: number; instantDeath: boolean }> = [];
     for (let i = 0; i < toWoundRolls.length; i += 1) {
       const roll = toWoundRolls[i] ?? 0;
       const hit = hitWounds[i];
@@ -1340,7 +1711,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       }
       const need = woundThreshold(hit.strength, target.toughness);
       if (roll >= need) {
-        woundResults.push({ ap: hit.ap });
+        woundResults.push({ ap: hit.ap, instantDeath: hit.strength >= target.toughness * 2 });
       }
     }
     const wounds = woundResults.length;
@@ -1349,6 +1720,8 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     const saveRolls: number[] = [];
     let saveSuccesses = 0;
     let failedSaves = 0;
+    let instantDeathFailed = 0;
+    const unsavedWounds: Array<{ instantDeath: boolean }> = [];
     let saveType: "armor" | "cover" = "armor";
     let saveThreshold = 7;
     let firstSaveChoice: { type: "armor" | "cover"; threshold: number } | null = null;
@@ -1366,6 +1739,10 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       const saveChoice = saveOptions.sort((a, b) => a.threshold - b.threshold)[0] ?? null;
       if (!saveChoice) {
         failedSaves += 1;
+        if (wound.instantDeath) {
+          instantDeathFailed += 1;
+        }
+        unsavedWounds.push({ instantDeath: wound.instantDeath });
         continue;
       }
       if (!firstSaveChoice) {
@@ -1377,6 +1754,10 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         saveSuccesses += 1;
       } else {
         failedSaves += 1;
+        if (wound.instantDeath) {
+          instantDeathFailed += 1;
+        }
+        unsavedWounds.push({ instantDeath: wound.instantDeath });
       }
     }
 
@@ -1386,7 +1767,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     }
 
     const beforeModels = target.modelsRemaining;
-    const casualtyAllocation = allocateModelCasualties(target, failedSaves, casualtySource);
+    const casualtyAllocation = allocateModelCasualties(target, unsavedWounds, casualtySource);
     const removedModels = casualtyAllocation.removedModelIds.length;
     const afterModels = casualtyAllocation.updatedUnit.modelsRemaining;
 
@@ -1452,7 +1833,8 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       saveType,
       threshold: saveThreshold,
       successes: saveSuccesses,
-      failed: failedSaves
+      failed: failedSaves,
+      instantDeathFailed
     });
     events.push({
       type: "CasualtiesApplied",
@@ -1465,6 +1847,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       type: "ModelCasualtiesAllocated",
       targetId: target.id,
       removedModelIds: casualtyAllocation.removedModelIds,
+      instantDeathModelIds: casualtyAllocation.instantDeathModelIds,
       method: "nearest_to_source"
     });
     pushCoherencyEvent(events, nextState.units[target.id]);
@@ -1640,10 +2023,12 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     let attackerHits = 0;
     let attackerWounds = 0;
     let attackerUnsaved = 0;
+    let attackerInstantDeath = 0;
     let defenderAttacks = 0;
     let defenderHits = 0;
     let defenderWounds = 0;
     let defenderUnsaved = 0;
+    let defenderInstantDeath = 0;
 
     const initiativeValues = new Set<number>();
     for (const model of activeModels(attackerWorking)) {
@@ -1670,29 +2055,85 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         sourceModels: typeof attackerStrikers,
         targetUnit: UnitState,
         sourceHasChargeBonus: boolean
-      ): { attacks: number; hits: number; woundsByAp: number[] } => {
+      ): {
+        attacks: number;
+        hits: number;
+        wounds: Array<{ ap: number; instantDeath: boolean }>;
+        vehicleDamageInflicted: number;
+      } => {
         let attacks = 0;
         let hits = 0;
-        const woundsByAp: number[] = [];
+        const wounds: Array<{ ap: number; instantDeath: boolean }> = [];
+        let vehicleDamageInflicted = 0;
         for (const sourceModel of sourceModels) {
           const perModelAttacks = meleeAttackCountForModel(sourceUnit, sourceModel, sourceHasChargeBonus);
           attacks += perModelAttacks;
-          const hitThreshold = meleeHitThreshold(
-            modelWeaponSkill(sourceUnit, sourceModel),
-            targetUnit.weaponSkill
-          );
-          const hitRolls = rollD6(rng, perModelAttacks);
-          const modelHits = hitRolls.filter((roll) => roll >= hitThreshold).length;
+          let modelHits = 0;
+          if (isVehicleUnit(targetUnit)) {
+            const targetVehicle = targetUnit.vehicleState;
+            if (!targetVehicle) {
+              continue;
+            }
+            const autoHit = !targetVehicle.isWalker && (targetVehicle.immobilized || targetVehicle.movedInPreviousMovementPhase <= 0);
+            if (autoHit) {
+              modelHits = perModelAttacks;
+            } else {
+              const vehicleHitThreshold = targetVehicle.isWalker
+                ? meleeHitThreshold(modelWeaponSkill(sourceUnit, sourceModel), targetUnit.weaponSkill)
+                : 4;
+              const hitRolls = rollD6(rng, perModelAttacks);
+              modelHits = hitRolls.filter((roll) => roll >= vehicleHitThreshold).length;
+            }
+          } else {
+            const hitThreshold = meleeHitThreshold(modelWeaponSkill(sourceUnit, sourceModel), targetUnit.weaponSkill);
+            const hitRolls = rollD6(rng, perModelAttacks);
+            modelHits = hitRolls.filter((roll) => roll >= hitThreshold).length;
+          }
           hits += modelHits;
-          const woundThresholdStep = woundThreshold(meleeStrengthForModel(sourceUnit, sourceModel), targetUnit.toughness);
+
+          if (isVehicleUnit(targetUnit)) {
+            const targetVehicle = nextState.units[targetUnit.id];
+            if (!targetVehicle?.vehicleState || !targetVehicle.vehicleArmor) {
+              continue;
+            }
+            const armorValue = targetVehicle.vehicleState.isWalker ? targetVehicle.vehicleArmor.front : targetVehicle.vehicleArmor.rear;
+            const penetrationRolls = rollD6(rng, modelHits);
+            for (const penRoll of penetrationRolls) {
+              const totalPen = penRoll + meleeStrengthForModel(sourceUnit, sourceModel);
+              let hitKind: "glancing" | "penetrating" | null = null;
+              if (totalPen === armorValue) {
+                hitKind = "glancing";
+              } else if (totalPen > armorValue) {
+                hitKind = "penetrating";
+              }
+              if (!hitKind) {
+                continue;
+              }
+              const damageRoll = (rng.nextU32() % 6) + 1;
+              const modifier =
+                (hitKind === "glancing" ? -2 : 0) +
+                ((meleeApForModel(sourceModel) ?? 0) === 1 ? 1 : 0) +
+                (targetVehicle.vehicleState.openTopped ? 1 : 0);
+              const modifiedRoll = Math.max(1, Math.min(6, damageRoll + modifier));
+              applyResolvedVehicleDamage(nextState, events, sourceUnit.id, targetUnit.id, hitKind, damageRoll, modifier, modifiedRoll);
+              vehicleDamageInflicted += 1;
+              if ((nextState.units[targetUnit.id]?.modelsRemaining ?? 0) <= 0) {
+                break;
+              }
+            }
+            continue;
+          }
+
+          const modelStrength = meleeStrengthForModel(sourceUnit, sourceModel);
+          const woundThresholdStep = woundThreshold(modelStrength, targetUnit.toughness);
           const woundRolls = rollD6(rng, modelHits);
           const modelWounds = woundRolls.filter((roll) => roll >= woundThresholdStep).length;
           for (let i = 0; i < modelWounds; i += 1) {
             const ap = meleeApForModel(sourceModel);
-            woundsByAp.push(ap ?? 0);
+            wounds.push({ ap: ap ?? 0, instantDeath: modelStrength >= targetUnit.toughness * 2 });
           }
         }
-        return { attacks, hits, woundsByAp };
+        return { attacks, hits, wounds, vehicleDamageInflicted };
       };
 
       const attackerStep = resolveHitsAndWounds(attackerWorking, attackerStrikers, defenderWorking, attackerWorking.status.hasCharged);
@@ -1700,43 +2141,88 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
 
       attackerAttacks += attackerStep.attacks;
       attackerHits += attackerStep.hits;
-      attackerWounds += attackerStep.woundsByAp.length;
+      attackerWounds += attackerStep.wounds.length + attackerStep.vehicleDamageInflicted;
       defenderAttacks += defenderStep.attacks;
       defenderHits += defenderStep.hits;
-      defenderWounds += defenderStep.woundsByAp.length;
+      defenderWounds += defenderStep.wounds.length + defenderStep.vehicleDamageInflicted;
 
-      const countUnsaved = (targetUnit: UnitState, incomingAp: number[]): number => {
+      const countUnsaved = (
+        targetUnit: UnitState,
+        incomingWounds: Array<{ ap: number; instantDeath: boolean }>
+      ): { unsaved: number; instantDeath: number; wounds: Array<{ instantDeath: boolean }> } => {
         let unsaved = 0;
-        for (const ap of incomingAp) {
-          const armorAllowed = ap === 0 || ap > targetUnit.armorSave;
+        let instantDeath = 0;
+        const wounds: Array<{ instantDeath: boolean }> = [];
+        for (const wound of incomingWounds) {
+          const armorAllowed = wound.ap === 0 || wound.ap > targetUnit.armorSave;
           if (!armorAllowed) {
             unsaved += 1;
+            if (wound.instantDeath) {
+              instantDeath += 1;
+            }
+            wounds.push({ instantDeath: wound.instantDeath });
             continue;
           }
           const saveRoll = (rng.nextU32() % 6) + 1;
           if (saveRoll < targetUnit.armorSave) {
             unsaved += 1;
+            if (wound.instantDeath) {
+              instantDeath += 1;
+            }
+            wounds.push({ instantDeath: wound.instantDeath });
           }
         }
-        return unsaved;
+        return { unsaved, instantDeath, wounds };
       };
 
-      const defenderUnsavedStep = countUnsaved(defenderWorking, attackerStep.woundsByAp);
-      const attackerUnsavedStep = countUnsaved(attackerWorking, defenderStep.woundsByAp);
+      const defenderUnsavedResult = countUnsaved(defenderWorking, attackerStep.wounds);
+      const attackerUnsavedResult = countUnsaved(attackerWorking, defenderStep.wounds);
+      const defenderUnsavedStep = defenderUnsavedResult.unsaved + attackerStep.vehicleDamageInflicted;
+      const attackerUnsavedStep = attackerUnsavedResult.unsaved + defenderStep.vehicleDamageInflicted;
+      const defenderInstantDeathStep = defenderUnsavedResult.instantDeath;
+      const attackerInstantDeathStep = attackerUnsavedResult.instantDeath;
       defenderUnsaved += defenderUnsavedStep;
       attackerUnsaved += attackerUnsavedStep;
+      defenderInstantDeath += defenderInstantDeathStep;
+      attackerInstantDeath += attackerInstantDeathStep;
 
       let attackerRemovedModelIdsStep: string[] = [];
       let defenderRemovedModelIdsStep: string[] = [];
-      if (attackerUnsavedStep > 0) {
-        const allocation = allocateModelCasualties(attackerWorking, attackerUnsavedStep, defenderWorking.pos);
+      const attackerBeforeStepModelIds = new Set(attackerWorking.models.map((model) => model.id));
+      const defenderBeforeStepModelIds = new Set(defenderWorking.models.map((model) => model.id));
+      if (attackerUnsavedStep > 0 && !isVehicleUnit(attackerWorking)) {
+        const incoming = [
+          ...attackerUnsavedResult.wounds,
+          ...Array.from({ length: defenderStep.vehicleDamageInflicted }, () => ({ instantDeath: false }))
+        ];
+        const allocation = allocateModelCasualties(attackerWorking, incoming, defenderWorking.pos);
         attackerWorking = allocation.updatedUnit;
         attackerRemovedModelIdsStep = allocation.removedModelIds;
       }
-      if (defenderUnsavedStep > 0) {
-        const allocation = allocateModelCasualties(defenderWorking, defenderUnsavedStep, attackerWorking.pos);
+      if (defenderUnsavedStep > 0 && !isVehicleUnit(defenderWorking)) {
+        const incoming = [
+          ...defenderUnsavedResult.wounds,
+          ...Array.from({ length: attackerStep.vehicleDamageInflicted }, () => ({ instantDeath: false }))
+        ];
+        const allocation = allocateModelCasualties(defenderWorking, incoming, attackerWorking.pos);
         defenderWorking = allocation.updatedUnit;
         defenderRemovedModelIdsStep = allocation.removedModelIds;
+      }
+      if (isVehicleUnit(attackerWorking)) {
+        attackerWorking = nextState.units[attackerId] ?? attackerWorking;
+      }
+      if (isVehicleUnit(defenderWorking)) {
+        defenderWorking = nextState.units[defenderId] ?? defenderWorking;
+      }
+      if (isVehicleUnit(attackerWorking) || isVehicleUnit(combatAttacker)) {
+        attackerRemovedModelIdsStep = Array.from(attackerBeforeStepModelIds).filter(
+          (id) => !(attackerWorking.models.some((model) => model.id === id))
+        );
+      }
+      if (isVehicleUnit(defenderWorking) || isVehicleUnit(combatDefender)) {
+        defenderRemovedModelIdsStep = Array.from(defenderBeforeStepModelIds).filter(
+          (id) => !(defenderWorking.models.some((model) => model.id === id))
+        );
       }
 
       events.push({
@@ -1747,14 +2233,16 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         attackerStrikers: attackerStrikers.length,
         attackerAttacks: attackerStep.attacks,
         attackerHits: attackerStep.hits,
-        attackerWounds: attackerStep.woundsByAp.length,
+        attackerWounds: attackerStep.wounds.length,
         attackerUnsavedInflicted: defenderUnsavedStep,
+        attackerInstantDeathInflicted: defenderInstantDeathStep,
         attackerRemovedModelIds: attackerRemovedModelIdsStep,
         defenderStrikers: defenderStrikers.length,
         defenderAttacks: defenderStep.attacks,
         defenderHits: defenderStep.hits,
-        defenderWounds: defenderStep.woundsByAp.length,
+        defenderWounds: defenderStep.wounds.length,
         defenderUnsavedInflicted: attackerUnsavedStep,
+        defenderInstantDeathInflicted: attackerInstantDeathStep,
         defenderRemovedModelIds: defenderRemovedModelIdsStep
       });
       if (attackerWorking.modelsRemaining <= 0 || defenderWorking.modelsRemaining <= 0) {
@@ -1796,10 +2284,12 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       attackerHits,
       attackerWounds,
       attackerUnsaved,
+      attackerInstantDeath,
       defenderAttacks,
       defenderHits,
       defenderWounds,
-      defenderUnsaved
+      defenderUnsaved,
+      defenderInstantDeath
     });
     events.push({
       type: "CasualtiesApplied",

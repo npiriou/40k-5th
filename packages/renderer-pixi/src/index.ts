@@ -24,6 +24,8 @@ const FALLBACK_FX_DURATION_SEC = 0.6;
 const DYING_ANIM_DURATION_SEC = 0.42;
 const DAMAGE_POPUP_DURATION_SEC = 0.62;
 const DAMAGE_POPUP_RISE_PX = 18;
+const EXPLOSION_FX_DURATION_SEC = 1.05;
+const EXPLOSION_FX_MAX_RADIUS_PX = 72;
 const DEFAULT_MODEL_RADIUS_INCHES = 0.45;
 
 export interface RendererOptions {
@@ -32,6 +34,7 @@ export interface RendererOptions {
   onWorldClick?: (point: { x: number; y: number }) => void;
   onRightClick?: () => void;
   onUnitHover?: (payload: { unitId: string | null; screenX: number; screenY: number }) => void;
+  onAnimationStateChange?: (isAnimating: boolean) => void;
 }
 
 type PresentationMode = "start" | "deploy" | "battle" | "end";
@@ -40,6 +43,7 @@ interface PresentationState {
   mode: PresentationMode;
   deployedUnitIds: Set<string>;
   showDeploymentZones: boolean;
+  suppressRuler: boolean;
 }
 
 export class PixiBoardRenderer {
@@ -60,6 +64,7 @@ export class PixiBoardRenderer {
   private readonly meleeGraphics: Graphics;
   private readonly moraleGraphics: Graphics;
   private readonly deathGraphics: Graphics;
+  private readonly explosionGraphics: Graphics;
   private readonly shotGraphics: Graphics;
   private readonly templateGraphics: Graphics;
   private readonly hoverLabel: Text;
@@ -145,6 +150,14 @@ export class PixiBoardRenderer {
     delay: number;
     color: number;
   }> = [];
+  private readonly explosionFx: Array<{
+    x: number;
+    y: number;
+    duration: number;
+    t: number;
+    delay: number;
+    maxRadius: number;
+  }> = [];
   private readonly damagePopups: Array<{
     text: Text;
     baseX: number;
@@ -169,10 +182,16 @@ export class PixiBoardRenderer {
   private presentation: PresentationState = {
     mode: "start",
     deployedUnitIds: new Set<string>(),
-    showDeploymentZones: true
+    showDeploymentZones: true,
+    suppressRuler: false
   };
+  private readonly onAnimationStateChange: ((isAnimating: boolean) => void) | undefined;
+  private animationBusy = false;
 
   private isRulerPhase(phase: GameState["phase"]): boolean {
+    if (this.presentation.suppressRuler) {
+      return false;
+    }
     if (phase === "movement") {
       return true;
     }
@@ -340,6 +359,7 @@ export class PixiBoardRenderer {
 
   constructor(options: RendererOptions, initialState: GameState) {
     this.state = initialState;
+    this.onAnimationStateChange = options.onAnimationStateChange;
     this.app = new Application({
       resizeTo: options.container,
       antialias: true,
@@ -390,6 +410,7 @@ export class PixiBoardRenderer {
     this.meleeGraphics = new Graphics();
     this.moraleGraphics = new Graphics();
     this.deathGraphics = new Graphics();
+    this.explosionGraphics = new Graphics();
     this.shotGraphics = new Graphics();
     this.templateGraphics = new Graphics();
     this.hoverLabel = new Text("", {
@@ -408,6 +429,7 @@ export class PixiBoardRenderer {
       this.meleeGraphics,
       this.moraleGraphics,
       this.deathGraphics,
+      this.explosionGraphics,
       this.shotGraphics,
       this.templateGraphics
     );
@@ -559,12 +581,13 @@ export class PixiBoardRenderer {
     });
 
     this.draw();
+    this.emitAnimationStateIfChanged();
   }
 
   updateState(
     state: GameState,
     events: Event[] = [],
-    presentation?: { mode?: PresentationMode; deployedUnitIds?: string[]; showDeploymentZones?: boolean }
+    presentation?: { mode?: PresentationMode; deployedUnitIds?: string[]; showDeploymentZones?: boolean; suppressRuler?: boolean }
   ): void {
     const previousState = this.state;
     this.state = state;
@@ -572,7 +595,8 @@ export class PixiBoardRenderer {
       this.presentation = {
         mode: presentation.mode ?? this.presentation.mode,
         deployedUnitIds: new Set<string>(presentation.deployedUnitIds ?? Array.from(this.presentation.deployedUnitIds)),
-        showDeploymentZones: presentation.showDeploymentZones ?? this.presentation.showDeploymentZones
+        showDeploymentZones: presentation.showDeploymentZones ?? this.presentation.showDeploymentZones,
+        suppressRuler: presentation.suppressRuler ?? this.presentation.suppressRuler
       };
     }
     const stagedCasualtyUnits = new Set<string>();
@@ -734,6 +758,16 @@ export class PixiBoardRenderer {
         const attackerRemovalsByInit = this.allocateRemovalsByInitiative(attackerRemovedTotal, thresholds, defenderStrikesByInit);
         const defenderUnsavedByInit = this.allocateRemovalsByInitiative(event.defenderUnsaved, thresholds, attackerStrikesByInit);
         const attackerUnsavedByInit = this.allocateRemovalsByInitiative(event.attackerUnsaved, thresholds, defenderStrikesByInit);
+        const defenderInstantDeathByInit = this.allocateRemovalsByInitiative(
+          event.defenderInstantDeath ?? 0,
+          thresholds,
+          attackerStrikesByInit
+        );
+        const attackerInstantDeathByInit = this.allocateRemovalsByInitiative(
+          event.attackerInstantDeath ?? 0,
+          thresholds,
+          defenderStrikesByInit
+        );
         const meleeStartDelay = Math.max(serializedDelay, this.queueTailSec(this.motionFx), modelMoveTailSec) + ASSAULT_PHASE_GAP_SEC;
 
         const nearestTarget = (source: UnitState["models"][number], candidates: UnitState["models"]): UnitState["models"][number] | null => {
@@ -807,12 +841,22 @@ export class PixiBoardRenderer {
 
           const damageDelay = stageStrikeEnd;
           const defenderUnsavedAtStep = defenderUnsavedByInit.get(step) ?? 0;
-          if (defenderUnsavedAtStep > 0) {
-            this.queueDamagePopups(defenderBefore.id, defenderUnsavedAtStep, damageDelay, 0xffe2cf);
+          const defenderInstantDeathAtStep = defenderInstantDeathByInit.get(step) ?? 0;
+          const defenderRegularAtStep = Math.max(0, defenderUnsavedAtStep - defenderInstantDeathAtStep);
+          if (defenderRegularAtStep > 0) {
+            this.queueDamagePopups(defenderBefore.id, defenderRegularAtStep, damageDelay, 0xffe2cf);
+          }
+          if (defenderInstantDeathAtStep > 0) {
+            this.queueDamagePopups(defenderBefore.id, defenderInstantDeathAtStep, damageDelay, 0xffe2cf, "-1 💀");
           }
           const attackerUnsavedAtStep = attackerUnsavedByInit.get(step) ?? 0;
-          if (attackerUnsavedAtStep > 0) {
-            this.queueDamagePopups(attackerBefore.id, attackerUnsavedAtStep, damageDelay, 0xdde8ff);
+          const attackerInstantDeathAtStep = attackerInstantDeathByInit.get(step) ?? 0;
+          const attackerRegularAtStep = Math.max(0, attackerUnsavedAtStep - attackerInstantDeathAtStep);
+          if (attackerRegularAtStep > 0) {
+            this.queueDamagePopups(attackerBefore.id, attackerRegularAtStep, damageDelay, 0xdde8ff);
+          }
+          if (attackerInstantDeathAtStep > 0) {
+            this.queueDamagePopups(attackerBefore.id, attackerInstantDeathAtStep, damageDelay, 0xdde8ff, "-1 💀");
           }
 
           const casualtyDelay = damageDelay;
@@ -878,7 +922,14 @@ export class PixiBoardRenderer {
       }
       if (event.type === "SavesResolved" && event.failed > 0) {
         const damageDelay = Math.max(serializedDelay, this.overallFxTailSec()) + 0.04;
-        this.queueDamagePopups(event.targetId, event.failed, damageDelay, 0xffe8d6);
+        const instantDeathFailed = Math.max(0, event.instantDeathFailed ?? 0);
+        const regularFailed = Math.max(0, event.failed - instantDeathFailed);
+        if (regularFailed > 0) {
+          this.queueDamagePopups(event.targetId, regularFailed, damageDelay, 0xffe8d6);
+        }
+        if (instantDeathFailed > 0) {
+          this.queueDamagePopups(event.targetId, instantDeathFailed, damageDelay, 0xffe8d6, "-1 💀");
+        }
       }
       if (event.type === "ModelCasualtiesAllocated" && stagedCasualtyUnits.has(event.targetId)) {
         const unitBefore = previousState.units[event.targetId];
@@ -942,6 +993,11 @@ export class PixiBoardRenderer {
           t: TEMPLATE_ANIM_DURATION_SEC
         };
       }
+      if (event.type === "VehicleDamageResolved" && event.result === "explodes") {
+        const delay = Math.max(serializedDelay, this.overallFxTailSec()) + 0.06;
+        this.queueExplosionFx(event.targetId, previousState, state, delay);
+        serializedDelay = delay + EXPLOSION_FX_DURATION_SEC + 0.16;
+      }
     }
     if (sweptLoserIds.size > 0) {
       const sweepRemovalBaseDelay = Math.max(serializedDelay, this.overallFxTailSec()) + ASSAULT_PHASE_GAP_SEC;
@@ -971,9 +1027,14 @@ export class PixiBoardRenderer {
       }
     }
     this.draw();
+    this.emitAnimationStateIfChanged();
   }
 
   destroy(): void {
+    if (this.animationBusy) {
+      this.animationBusy = false;
+      this.onAnimationStateChange?.(false);
+    }
     this.app.destroy(true, { children: true, texture: true, baseTexture: true });
     this.modelVisuals.clear();
     this.portraitTextureCache.clear();
@@ -991,6 +1052,7 @@ export class PixiBoardRenderer {
     this.meleeFx.length = 0;
     this.moraleFx.length = 0;
     this.deathFx.length = 0;
+    this.explosionFx.length = 0;
     this.casualtyTimeline.length = 0;
     for (const popup of this.damagePopups) {
       this.damageTextLayer.removeChild(popup.text);
@@ -1197,14 +1259,14 @@ export class PixiBoardRenderer {
     return strength;
   }
 
-  private queueDamagePopups(unitId: string, count: number, delay: number, color = 0xfff0e0): void {
+  private queueDamagePopups(unitId: string, count: number, delay: number, color = 0xfff0e0, textValue = "-1"): void {
     const unit = this.state.units[unitId];
     if (!unit || count <= 0) {
       return;
     }
     const base = this.unitVisualPos.get(unitId) ?? { x: unit.pos.x * PX_PER_INCH, y: unit.pos.y * PX_PER_INCH };
     for (let i = 0; i < count; i += 1) {
-      const text = new Text("-1", {
+      const text = new Text(textValue, {
         fill: color,
         fontSize: 14,
         fontFamily: "monospace",
@@ -1234,9 +1296,49 @@ export class PixiBoardRenderer {
       this.queueTailSec(this.meleeFx),
       this.queueTailSec(this.moraleFx),
       this.queueTailSec(this.deathFx),
+      this.queueTailSec(this.explosionFx),
       this.queueTailSec(this.damagePopups),
       templateTail
     );
+  }
+
+  private queueExplosionFx(unitId: string, previousState: GameState, nextState: GameState, delay: number): void {
+    const before = previousState.units[unitId];
+    const after = nextState.units[unitId];
+    const anchor = before ?? after;
+    if (!anchor) {
+      return;
+    }
+    const anchorModel = before?.models[0] ?? after?.models[0];
+    const x = (anchorModel?.pos.x ?? anchor.pos.x) * PX_PER_INCH;
+    const y = (anchorModel?.pos.y ?? anchor.pos.y) * PX_PER_INCH;
+    this.explosionFx.push({
+      x,
+      y,
+      duration: EXPLOSION_FX_DURATION_SEC,
+      t: EXPLOSION_FX_DURATION_SEC,
+      delay: Math.max(0, delay),
+      maxRadius: EXPLOSION_FX_MAX_RADIUS_PX
+    });
+    const popup = new Text("EXPLODES!", {
+      fill: 0xfff3b0,
+      fontSize: 16,
+      fontFamily: "monospace",
+      fontWeight: "700",
+      stroke: 0x000000,
+      strokeThickness: 3
+    });
+    popup.anchor.set(0.5, 0.5);
+    this.damageTextLayer.addChild(popup);
+    this.damagePopups.push({
+      text: popup,
+      baseX: x,
+      baseY: y - 16,
+      duration: Math.max(DAMAGE_POPUP_DURATION_SEC, EXPLOSION_FX_DURATION_SEC * 0.85),
+      t: Math.max(DAMAGE_POPUP_DURATION_SEC, EXPLOSION_FX_DURATION_SEC * 0.85),
+      delay: Math.max(0, delay),
+      risePx: DAMAGE_POPUP_RISE_PX + 8
+    });
   }
 
   private allocateRemovalsByInitiative(total: number, thresholds: number[], strikesByInitiative: Map<number, number>): Map<number, number> {
@@ -1362,14 +1464,15 @@ export class PixiBoardRenderer {
       activeUnitIds.add(unit.id);
 
       const ringColor = unit.ownerId === "player-1" ? 0x2274a5 : 0x2b8f46;
+      const assaultStep = this.assaultSubphase();
       const isActivated =
         (this.state.phase === "movement" && unit.status.hasMoved) ||
         (this.state.phase === "shooting" && unit.status.hasShot) ||
-        (this.state.phase === "assault" && unit.status.hasCharged);
+        (this.state.phase === "assault" &&
+          ((assaultStep === "charge" && unit.status.hasCharged) || (assaultStep === "fight" && unit.status.hasFought)));
       const lockedOutOfAssault = unit.status.locked && (this.state.phase === "movement" || this.state.phase === "shooting");
       const sprintLockedOutOfCharge = this.state.phase === "assault" && unit.status.hasRun;
-      const nonEngagedInFightSubphase =
-        this.state.phase === "assault" && this.assaultSubphase() === "fight" && !unit.status.locked;
+      const nonEngagedInFightSubphase = this.state.phase === "assault" && assaultStep === "fight" && !unit.status.locked;
 
       let centerTargetX = 0;
       let centerTargetY = 0;
@@ -1650,9 +1753,37 @@ export class PixiBoardRenderer {
     this.drawMeleeFx();
     this.drawMoraleFx();
     this.drawDeathFx();
+    this.drawExplosionFx();
     this.drawProjectileFx();
     this.drawTemplateAnim();
     this.tickAssaultShake();
+    this.emitAnimationStateIfChanged();
+  }
+
+  private hasActiveAnimations(): boolean {
+    return (
+      this.modelMoveAnims.size > 0 ||
+      this.pendingModelRemovalDelays.size > 0 ||
+      this.casualtyTimeline.length > 0 ||
+      this.projectileFx.length > 0 ||
+      this.motionFx.length > 0 ||
+      this.meleeFx.length > 0 ||
+      this.moraleFx.length > 0 ||
+      this.deathFx.length > 0 ||
+      this.explosionFx.length > 0 ||
+      this.damagePopups.length > 0 ||
+      this.templateAnim !== null ||
+      this.assaultShake !== null
+    );
+  }
+
+  private emitAnimationStateIfChanged(): void {
+    const busy = this.hasActiveAnimations();
+    if (busy === this.animationBusy) {
+      return;
+    }
+    this.animationBusy = busy;
+    this.onAnimationStateChange?.(busy);
   }
 
   private triggerAssaultShake(duration: number, amplitudePx: number): void {
@@ -1878,6 +2009,41 @@ export class PixiBoardRenderer {
       fx.t -= this.app.ticker.deltaMS / 1000;
       if (fx.t <= 0) {
         this.deathFx.splice(i, 1);
+      }
+    }
+  }
+
+  private drawExplosionFx(): void {
+    this.explosionGraphics.clear();
+    if (this.explosionFx.length === 0) {
+      return;
+    }
+    for (let i = this.explosionFx.length - 1; i >= 0; i -= 1) {
+      const fx = this.explosionFx[i];
+      if (!fx) {
+        continue;
+      }
+      if (fx.delay > 0) {
+        fx.delay -= this.app.ticker.deltaMS / 1000;
+        continue;
+      }
+      const alpha = Math.max(0, Math.min(1, fx.t / fx.duration));
+      const progress = 1 - alpha;
+      const coreRadius = 8 + progress * (fx.maxRadius * 0.45);
+      const shockRadius = 14 + progress * fx.maxRadius;
+      this.explosionGraphics.beginFill(0xfff5cc, alpha * 0.95);
+      this.explosionGraphics.drawCircle(fx.x, fx.y, coreRadius);
+      this.explosionGraphics.endFill();
+      this.explosionGraphics.beginFill(0xffb347, alpha * 0.45);
+      this.explosionGraphics.drawCircle(fx.x, fx.y, coreRadius * 1.55);
+      this.explosionGraphics.endFill();
+      this.explosionGraphics.lineStyle(3, 0xff6f3c, alpha * 0.9);
+      this.explosionGraphics.drawCircle(fx.x, fx.y, shockRadius);
+      this.explosionGraphics.lineStyle(1.5, 0xffd166, alpha * 0.7);
+      this.explosionGraphics.drawCircle(fx.x, fx.y, shockRadius * 0.7);
+      fx.t -= this.app.ticker.deltaMS / 1000;
+      if (fx.t <= 0) {
+        this.explosionFx.splice(i, 1);
       }
     }
   }

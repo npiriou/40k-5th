@@ -44,6 +44,11 @@ function makeUnit(
       side: number;
       rear: number;
     };
+    vehicleState?: {
+      openTopped: boolean;
+      isWalker: boolean;
+      weapons: string[];
+    };
     weapon: {
       id: string;
       range: number;
@@ -93,6 +98,18 @@ function makeUnit(
   }
   if (stats.vehicleArmor !== undefined) {
     unit.vehicleArmor = stats.vehicleArmor;
+  }
+  if (stats.vehicleState !== undefined) {
+    unit.vehicleState = {
+      openTopped: stats.vehicleState.openTopped,
+      isWalker: stats.vehicleState.isWalker,
+      destroyedMode: null,
+      immobilized: false,
+      shaken: false,
+      stunned: false,
+      weapons: [...stats.vehicleState.weapons],
+      movedInPreviousMovementPhase: 0
+    };
   }
   return unit;
 }
@@ -250,6 +267,11 @@ export function createInitialState(seed: number): GameState {
         leadership: 10,
         armorSave: 3,
         vehicleArmor: { front: 12, side: 12, rear: 10 },
+        vehicleState: {
+          openTopped: false,
+          isWalker: true,
+          weapons: ["w_multi_melta", "mw_dread_ccw"]
+        },
         weapon: { id: "w_multi_melta", range: 24, strength: 8, ap: 1, type: "heavy", shots: 1 }
       }),
       "unit-3": makeUnit("unit-3", "Boyz Mob", "player-2", "ork_boyz_mob_aobr", { x: 12, y: 6 }, {

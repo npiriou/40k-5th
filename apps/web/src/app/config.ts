@@ -1,0 +1,24 @@
+export const MAX_MOVE_DISTANCE_INCHES = 6;
+export const SHOOTING_RESOLVE_DELAY_MS = 360;
+export const MOVE_RESOLVE_DELAY_MS = 180;
+export const CHARGE_RESOLVE_DELAY_MS = 760;
+export const MELEE_RESOLVE_DELAY_MS = 1450;
+export const ASSAULT_PHASE_GAP_MS = 500;
+export const ASSAULT_INIT_GAP_MS = 500;
+export const MODEL_MOVE_DURATION_MS = 150;
+export const DEPLOYMENT_PADDING = 1.2;
+export const AUTO_DEPLOY_MIN_FRIENDLY_GAP_INCHES = 4;
+export const AUTO_DEPLOY_MIN_ENEMY_GAP_INCHES = 12;
+export const AUTO_DEPLOY_ATTEMPTS_PER_UNIT = 300;
+export const AUTO_DEPLOY_RESTART_ATTEMPTS = 120;
+export const AI_PHASE_CHANGE_DELAY_MS = 2000;
+export const AI_SHOOTING_ANIMATION_WAIT_MS = 900;
+export const AI_MELEE_ANIMATION_WAIT_MS = 1600;
+export const AI_CHARGE_FAIL_ANIMATION_WAIT_MS = 500;
+export const AI_MIN_MOVE_ANIMATION_WAIT_MS = 450;
+export const AI_ASSAULT_RESOLVE_BUFFER_MS = 350;
+export const DEFENDER_REACTION_SETTLE_MIN_MS = 700;
+
+export type SceneMode = "start" | "deploy" | "battle" | "end";
+export type DeploymentMode = "auto" | "p1p2";
+export type OpponentMode = "human" | "ai";

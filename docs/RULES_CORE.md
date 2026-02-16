@@ -114,6 +114,7 @@ Events must contain enough data to render an audit trail:
 5. Produce outcomes events.
 6. Apply casualties at unit-level:
    - reduce `modelsRemaining`, clamp at 0
+   - unsaved wounds from attacks with `Strength >= 2 * Toughness` apply Instant Death (remove the allocated model regardless of remaining wounds)
 7. Record casualties for phase-end morale evaluation.
 
 ---
@@ -128,6 +129,29 @@ Events must contain enough data to render an audit trail:
   - loser tests with `Leadership - combat margin` (minimum 2)
 - Tank shock:
   - deferred for now (no tanks in current playable scope)
+
+---
+
+## Vehicle damage (implemented subset)
+- Units with `vehicleArmor` + `vehicleState` resolve damage through AV penetration and the 5e damage table.
+- Shooting vs vehicles:
+  - to-hit remains ballistic.
+  - each hit rolls `D6 + Strength` against vehicle AV (currently front facing in core until orientation/facing is modeled).
+  - glancing/penetrating hits can be negated by cover save.
+  - each unsaved glancing/penetrating hit rolls on vehicle damage table with modifiers:
+    - glancing `-2`
+    - AP1 `+1`
+    - open-topped `+1`
+- Damage results implemented:
+  - `shaken`, `stunned`, `weapon_destroyed`, `immobilized`, `wrecked`, `explodes`.
+  - weapon/immobilized cascading is implemented (no weapons -> immobilized; repeated immobilized -> weapon destroyed; repeated damaged while immobile and weaponless -> wrecked).
+- Melee vs vehicles:
+  - against walkers: to-hit uses WS table and penetration uses front AV.
+  - against non-walkers: attacks auto-hit if immobilized or did not move in previous movement phase; otherwise 4+.
+  - non-walker melee penetration uses rear AV.
+- Current simplifications:
+  - attacker weapon choice for `Weapon Destroyed` is deterministic first-remaining weapon.
+  - shooting facing currently resolves to front AV until per-vehicle orientation is tracked.
 
 ---
 

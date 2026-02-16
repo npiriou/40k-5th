@@ -48,6 +48,14 @@ export function cloneState(state: GameState): GameState {
           })),
           engagedWith: [...unit.engagedWith],
           status: { ...unit.status },
+          ...(unit.vehicleState
+            ? {
+                vehicleState: {
+                  ...unit.vehicleState,
+                  weapons: [...unit.vehicleState.weapons]
+                }
+              }
+            : {}),
           weapon: {
             ...unit.weapon,
             ...(unit.weapon.template ? { template: { ...unit.weapon.template } } : {})
@@ -120,6 +128,16 @@ export function resetUnitForTurn(unit: UnitState): UnitState {
   return {
     ...unit,
     shootingMode: "default",
+    ...(unit.vehicleState
+      ? {
+          vehicleState: {
+            ...unit.vehicleState,
+            shaken: false,
+            stunned: false,
+            movedInPreviousMovementPhase: 0
+          }
+        }
+      : {}),
     status: {
       ...unit.status,
       hasMoved: false,
@@ -431,6 +449,56 @@ export function modelRangedWeapon(unit: UnitState, model: ModelState): UnitState
   };
 }
 
+function tacticalFallbackWeaponForMode(mode: UnitState["shootingMode"]): UnitState["weapon"] {
+  if (mode === "sidearm") {
+    return {
+      id: "w_bolt_pistol",
+      range: 12,
+      strength: 4,
+      ap: 5,
+      isPistol: true,
+      type: "assault",
+      shots: 1
+    };
+  }
+  return {
+    id: "w_boltgun",
+    range: 24,
+    strength: 4,
+    ap: 5,
+    type: "rapid_fire",
+    shots: 1
+  };
+}
+
+export function shootingWeaponForModel(attacker: UnitState, model: ModelState, distanceInches: number): UnitState["weapon"] {
+  const weapon = modelRangedWeapon(attacker, model);
+  if (attacker.unitDefId !== "sm_tactical_squad_aobr") {
+    return weapon;
+  }
+
+  const modelWeaponId = model.rangedWeapon?.id;
+  if (!modelWeaponId) {
+    return weapon;
+  }
+
+  if (modelWeaponId === "w_flamer") {
+    if (distanceInches <= weapon.range) {
+      return weapon;
+    }
+    return tacticalFallbackWeaponForMode(attacker.shootingMode);
+  }
+
+  if (modelWeaponId === "w_missile_launcher_frag" || modelWeaponId === "w_missile_launcher_krak") {
+    if (!attacker.status.hasMoved && attacker.shootingMode !== "sidearm") {
+      return weapon;
+    }
+    return tacticalFallbackWeaponForMode(attacker.shootingMode);
+  }
+
+  return weapon;
+}
+
 function pointToSegmentDistance(point: { x: number; y: number }, from: { x: number; y: number }, to: { x: number; y: number }): number {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
@@ -691,7 +759,7 @@ export function shotCountForWeapon(
 }
 
 export function shotCountForModel(attacker: UnitState, model: ModelState, distanceInches: number): number {
-  const weapon = modelRangedWeapon(attacker, model);
+  const weapon = shootingWeaponForModel(attacker, model, distanceInches);
   if (distanceInches > weapon.range) {
     return 0;
   }
@@ -749,14 +817,22 @@ export function createUnitModels(
   return models;
 }
 
+export interface IncomingWound {
+  instantDeath?: boolean;
+}
+
 export function allocateModelCasualties(
   unit: UnitState,
-  woundCount: number,
+  woundInput: number | IncomingWound[],
   source: { x: number; y: number }
-): { updatedUnit: UnitState; removedModelIds: string[] } {
+): { updatedUnit: UnitState; removedModelIds: string[]; instantDeathModelIds: string[] } {
   const currentModels = activeModels(unit);
-  if (woundCount <= 0 || currentModels.length === 0) {
-    return { updatedUnit: unit, removedModelIds: [] };
+  const incomingWounds: IncomingWound[] =
+    typeof woundInput === "number"
+      ? Array.from({ length: Math.max(0, Math.floor(woundInput)) }, () => ({}))
+      : woundInput;
+  if (incomingWounds.length <= 0 || currentModels.length === 0) {
+    return { updatedUnit: unit, removedModelIds: [], instantDeathModelIds: [] };
   }
 
   const isCoherentModelSet = (models: ModelState[]): boolean => {
@@ -795,11 +871,13 @@ export function allocateModelCasualties(
       });
   };
 
-  let pendingWounds = woundCount;
+  let pendingWoundIndex = 0;
   const removedModelIds: string[] = [];
+  const instantDeathModelIds: string[] = [];
   let workingModels = currentModels.map((model) => ({ ...model }));
 
-  while (pendingWounds > 0 && workingModels.length > 0) {
+  while (pendingWoundIndex < incomingWounds.length && workingModels.length > 0) {
+    const incoming = incomingWounds[pendingWoundIndex] ?? {};
     const ranked = rankCandidates(workingModels);
     let chosen = ranked.find((candidate) => {
       if (candidate.model.woundsRemaining > 1) {
@@ -820,8 +898,13 @@ export function allocateModelCasualties(
       break;
     }
 
-    chosenModel.woundsRemaining -= 1;
-    pendingWounds -= 1;
+    if (incoming.instantDeath) {
+      chosenModel.woundsRemaining = 0;
+      instantDeathModelIds.push(chosenModel.id);
+    } else {
+      chosenModel.woundsRemaining -= 1;
+    }
+    pendingWoundIndex += 1;
     if (chosenModel.woundsRemaining <= 0) {
       removedModelIds.push(chosenModel.id);
       workingModels = workingModels.filter((model) => model.id !== chosenModel.id);
@@ -847,7 +930,8 @@ export function allocateModelCasualties(
       models: survivors,
       modelsRemaining: survivors.length
     },
-    removedModelIds
+    removedModelIds,
+    instantDeathModelIds
   };
 }
 

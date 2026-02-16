@@ -2,301 +2,42 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { PixiBoardRenderer } from "@aobr/renderer-pixi";
 import { applyAction, createInitialState, createRng, isActionLegal, type Action, type ActionResult, type Event, type GameState } from "@aobr/rules-core";
 import type { AiWorkerDecision, AiWorkerRequest, AiWorkerResponse } from "./ai-worker-types";
-
-const MAX_MOVE_DISTANCE_INCHES = 6;
-const SHOOTING_RESOLVE_DELAY_MS = 360;
-const MOVE_RESOLVE_DELAY_MS = 180;
-const CHARGE_RESOLVE_DELAY_MS = 760;
-const MELEE_RESOLVE_DELAY_MS = 1450;
-const ASSAULT_PHASE_GAP_MS = 500;
-const ASSAULT_INIT_GAP_MS = 500;
-const MODEL_MOVE_DURATION_MS = 150;
-const DEPLOYMENT_PADDING = 1.2;
-const AUTO_DEPLOY_MIN_FRIENDLY_GAP_INCHES = 4;
-const AUTO_DEPLOY_MIN_ENEMY_GAP_INCHES = 12;
-const AUTO_DEPLOY_ATTEMPTS_PER_UNIT = 300;
-const AUTO_DEPLOY_RESTART_ATTEMPTS = 120;
-const AI_PHASE_CHANGE_DELAY_MS = 2000;
-const AI_SHOOTING_ANIMATION_WAIT_MS = 900;
-const AI_MELEE_ANIMATION_WAIT_MS = 1600;
-const AI_CHARGE_FAIL_ANIMATION_WAIT_MS = 500;
-const AI_MIN_MOVE_ANIMATION_WAIT_MS = 450;
-const AI_ASSAULT_RESOLVE_BUFFER_MS = 350;
-const DEFENDER_REACTION_SETTLE_MIN_MS = 700;
-
-function clampDestination(from: { x: number; y: number }, to: { x: number; y: number }, maxDistance: number): { x: number; y: number } {
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const dist = Math.hypot(dx, dy);
-  if (dist <= maxDistance || dist === 0) {
-    return to;
-  }
-
-  const factor = maxDistance / dist;
-  return { x: from.x + dx * factor, y: from.y + dy * factor };
-}
-
-function clampMoveDestination(from: { x: number; y: number }, to: { x: number; y: number }): { x: number; y: number } {
-  return clampDestination(from, to, MAX_MOVE_DISTANCE_INCHES);
-}
-
-function factionLabel(ownerId: string | null | undefined): string {
-  if (!ownerId) {
-    return "Unknown";
-  }
-  if (ownerId === "player-1") {
-    return "Space Marines";
-  }
-  if (ownerId === "player-2") {
-    return "Orks";
-  }
-  return ownerId;
-}
-
-function assaultSubphase(state: GameState): "charge" | "defender_reaction" | "fight" {
-  if (state.phase !== "assault") {
-    return "charge";
-  }
-  return state.assaultSubphase ?? "fight";
-}
-
-function hasUnresolvedAssaultFight(state: GameState): boolean {
-  if (state.phase !== "assault" || assaultSubphase(state) !== "fight") {
-    return false;
-  }
-  return Object.values(state.units).some((unit) => {
-    if (unit.ownerId !== state.activePlayerId || unit.modelsRemaining <= 0 || unit.status.hasFought || !unit.status.locked) {
-      return false;
-    }
-    return unit.engagedWith.some((enemyId) => {
-      const enemy = state.units[enemyId];
-      return Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== unit.ownerId);
-    });
-  });
-}
-
-type SceneMode = "start" | "deploy" | "battle" | "end";
-type DeploymentMode = "auto" | "p1p2";
-type OpponentMode = "human" | "ai";
-type UnitPanelEquipment = {
-  id: string;
-  name: string;
-  detail: string;
-};
-
-type UnitPanelCodex = {
-  modelCount: number;
-  portraitLabel: string;
-  portraitSrc: string;
-  specialRules: string[];
-  equipment: UnitPanelEquipment[];
-};
-
-type PortraitSpec = {
-  portraitLabel: string;
-  portraitSrc: string;
-};
-
-function moveUnitTo(state: GameState, unitId: string, to: { x: number; y: number }): GameState {
-  const unit = state.units[unitId];
-  if (!unit) {
-    return state;
-  }
-  const dx = to.x - unit.pos.x;
-  const dy = to.y - unit.pos.y;
-  return {
-    ...state,
-    units: {
-      ...state.units,
-      [unitId]: {
-        ...unit,
-        pos: { ...to },
-        models: unit.models.map((model) => ({
-          ...model,
-          pos: {
-            x: model.pos.x + dx,
-            y: model.pos.y + dy
-          }
-        }))
-      }
-    }
-  };
-}
-
-function deploymentOrder(state: GameState, firstOwnerId: string): string[] {
-  const owners = [firstOwnerId, firstOwnerId === "player-1" ? "player-2" : "player-1"];
-  return owners.flatMap((ownerId) =>
-    Object.values(state.units)
-      .filter((unit) => unit.ownerId === ownerId)
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((unit) => unit.id)
-  );
-}
-
-const UNIT_PANEL_CODEX: Record<string, UnitPanelCodex> = {
-  sm_captain_aobr: {
-    modelCount: 1,
-    portraitLabel: "Captain",
-    portraitSrc: "/portraits/space-marines/sm_captain_aobr.webp",
-    specialRules: ["Independent Character"],
-    equipment: [
-      { id: "eq_power_armour", name: "Power Armour", detail: "3+ armour save." },
-      { id: "eq_boltgun", name: "Boltgun", detail: 'R24", S4, AP5, Rapid Fire.' },
-      { id: "eq_power_sword", name: "Power Sword", detail: "Melee, AP2." },
-      { id: "eq_grenades", name: "Frag/Krak Grenades", detail: "Assault grenades and anti-armor grenade profile." }
-    ]
-  },
-  sm_tactical_squad_aobr: {
-    modelCount: 10,
-    portraitLabel: "Tactical Squad",
-    portraitSrc: "/portraits/space-marines/sm_tactical_squad_aobr.webp",
-    specialRules: [],
-    equipment: [
-      { id: "eq_power_armour", name: "Power Armour", detail: "3+ armour save." },
-      { id: "eq_bolt_pistol", name: "Bolt Pistol", detail: 'R12", S4, AP5, Pistol.' },
-      { id: "eq_boltgun", name: "Boltguns", detail: 'R24", S4, AP5, Rapid Fire.' },
-      { id: "eq_flamer", name: "Flamer", detail: "Template, S4, AP5, Assault 1." },
-      { id: "eq_missile_launcher", name: "Missile Launcher", detail: "Frag: blast anti-infantry. Krak: anti-armor shot." },
-      { id: "eq_sergeant_ccw", name: "Sergeant CCW", detail: "Close combat weapon on sergeant model." },
-      { id: "eq_grenades", name: "Frag/Krak Grenades", detail: "Standard assault grenades and anti-armor grenade profile." }
-    ]
-  },
-  sm_terminator_squad_aobr: {
-    modelCount: 5,
-    portraitLabel: "Terminators",
-    portraitSrc: "/portraits/space-marines/sm_terminator_squad_aobr.webp",
-    specialRules: [],
-    equipment: [
-      { id: "eq_terminator_armour", name: "Terminator Armour", detail: "2+ armour save." },
-      { id: "eq_storm_bolter", name: "Storm Bolter", detail: 'R24", S4, AP5, Assault 2.' },
-      { id: "eq_power_fist", name: "Power Fists", detail: "Melee, AP2, strikes at Initiative 1, strength multiplier." },
-      { id: "eq_power_sword", name: "Power Sword", detail: "Melee, AP2." }
-    ]
-  },
-  sm_dreadnought_aobr: {
-    modelCount: 1,
-    portraitLabel: "Dreadnought",
-    portraitSrc: "/portraits/space-marines/sm_dreadnought_aobr.webp",
-    specialRules: [],
-    equipment: [
-      { id: "eq_multi_melta", name: "Multi-melta", detail: 'R24", S8, AP1, Heavy 1.' },
-      { id: "eq_storm_bolter", name: "Storm Bolter", detail: 'R24", S4, AP5, Assault 2.' },
-      { id: "eq_dread_ccw", name: "Dreadnought CCW", detail: "Melee walker weapon, AP2, doubled strength in current sim profile." }
-    ]
-  },
-  ork_warboss_aobr: {
-    modelCount: 1,
-    portraitLabel: "Warboss",
-    portraitSrc: "/portraits/orks/ork_warboss_aobr.webp",
-    specialRules: ["Independent Character"],
-    equipment: [
-      { id: "eq_ork_armour", name: "Ork Armour", detail: "6+ armour save." },
-      { id: "eq_shoota", name: "Shoota", detail: 'R18", S4, AP6, Assault 2.' },
-      { id: "eq_power_klaw", name: "Power Klaw", detail: "Melee, AP2, strikes at Initiative 1, strength multiplier." }
-    ]
-  },
-  ork_nobz_mob_aobr: {
-    modelCount: 5,
-    portraitLabel: "Nobz",
-    portraitSrc: "/portraits/orks/ork_nobz_mob_aobr.webp",
-    specialRules: [],
-    equipment: [
-      { id: "eq_ork_armour", name: "Ork Armour", detail: "6+ armour save." },
-      { id: "eq_choppa", name: "Choppa", detail: "Melee weapon for close combat." },
-      { id: "eq_slugga", name: "Slugga", detail: 'R12", S4, AP6, Pistol.' }
-    ]
-  },
-  ork_boyz_mob_aobr: {
-    modelCount: 20,
-    portraitLabel: "Boyz Mob",
-    portraitSrc: "/portraits/orks/ork_boyz_mob_aobr.webp",
-    specialRules: [],
-    equipment: [
-      { id: "eq_ork_armour", name: "Ork Armour", detail: "6+ armour save." },
-      { id: "eq_choppa", name: "Choppa", detail: "Melee weapon for close combat." },
-      { id: "eq_slugga", name: "Slugga", detail: 'R12", S4, AP6, Pistol.' },
-      { id: "eq_big_shoota", name: "Big Shoota", detail: 'R36", S5, AP5, Assault 3 (carried by 2 models in AoBR list).' }
-    ]
-  },
-  ork_deffkoptas_aobr: {
-    modelCount: 3,
-    portraitLabel: "Deffkoptas",
-    portraitSrc: "/portraits/orks/ork_deffkoptas_aobr.webp",
-    specialRules: [],
-    equipment: [
-      { id: "eq_ork_armour", name: "Ork Armour", detail: "4+ armour save in the represented profile." },
-      { id: "eq_choppa", name: "Choppa", detail: "Melee weapon for close combat." },
-      { id: "eq_slugga", name: "Slugga", detail: 'R12", S4, AP6, Pistol.' },
-      { id: "eq_tl_rokkit", name: "Twin-linked Rokkit Launcha", detail: 'R24", S8, AP3, Assault 1.' }
-    ]
-  }
-};
-
-function fallbackEquipmentFromUnit(unit: GameState["units"][string]): UnitPanelEquipment[] {
-  const list: UnitPanelEquipment[] = [
-    {
-      id: `eq_primary_${unit.weapon.id}`,
-      name: unit.weapon.id.replaceAll("_", " "),
-      detail: `R${unit.weapon.range}", S${unit.weapon.strength}, AP${unit.weapon.ap}, ${unit.weapon.type} ${unit.weapon.shots}.`
-    }
-  ];
-  const seen = new Set<string>();
-  for (const model of unit.models) {
-    if (!model.meleeWeapon || seen.has(model.meleeWeapon.id)) {
-      continue;
-    }
-    seen.add(model.meleeWeapon.id);
-    list.push({
-      id: `eq_melee_${model.meleeWeapon.id}`,
-      name: model.meleeWeapon.id.replaceAll("_", " "),
-      detail: `Melee profile${model.meleeWeapon.ap ? `, AP${model.meleeWeapon.ap}` : ""}${model.meleeWeapon.strengthMultiplier ? `, x${model.meleeWeapon.strengthMultiplier} strength` : ""}${model.meleeWeapon.strikesAtInitiative1 ? ", strikes at Initiative 1" : ""}.`
-    });
-  }
-  return list;
-}
-
-function portraitForModel(unit: GameState["units"][string], modelId: string | null): PortraitSpec | null {
-  if (!modelId) {
-    return null;
-  }
-  const model = unit.models.find((candidate) => candidate.id === modelId);
-  if (!model) {
-    return null;
-  }
-  if (unit.unitDefId === "sm_tactical_squad_aobr") {
-    if (model.role === "sergeant") {
-      return {
-        portraitLabel: "Tactical Sergeant",
-        portraitSrc: "/portraits/space-marines/sm_tactical_sergeant_aobr.webp"
-      };
-    }
-    if (model.rangedWeapon?.id === "w_flamer") {
-      return {
-        portraitLabel: "Tactical Flamer",
-        portraitSrc: "/portraits/space-marines/sm_tactical_flamer_aobr.webp"
-      };
-    }
-    if (model.rangedWeapon?.id === "w_missile_launcher_frag" || model.rangedWeapon?.id === "w_missile_launcher_krak") {
-      return {
-        portraitLabel: "Tactical Missile Marine",
-        portraitSrc: "/portraits/space-marines/sm_tactical_missile_launcher_aobr.webp"
-      };
-    }
-  }
-  if (unit.unitDefId === "sm_terminator_squad_aobr" && model.role === "sergeant") {
-    return {
-      portraitLabel: "Terminator Sergeant",
-      portraitSrc: "/portraits/space-marines/sm_terminator_sergeant_aobr.webp"
-    };
-  }
-  if (unit.unitDefId === "ork_boyz_mob_aobr" && model.rangedWeapon?.id === "w_big_shoota") {
-    return {
-      portraitLabel: "Ork Boy (Big Shoota)",
-      portraitSrc: "/portraits/orks/ork_boy_big_shoota_aobr.webp"
-    };
-  }
-  return null;
-}
+import {
+  AI_ASSAULT_RESOLVE_BUFFER_MS,
+  AI_CHARGE_FAIL_ANIMATION_WAIT_MS,
+  AI_MELEE_ANIMATION_WAIT_MS,
+  AI_MIN_MOVE_ANIMATION_WAIT_MS,
+  AI_PHASE_CHANGE_DELAY_MS,
+  AI_SHOOTING_ANIMATION_WAIT_MS,
+  ASSAULT_PHASE_GAP_MS,
+  CHARGE_RESOLVE_DELAY_MS,
+  DEPLOYMENT_PADDING,
+  MELEE_RESOLVE_DELAY_MS,
+  MODEL_MOVE_DURATION_MS,
+  MOVE_RESOLVE_DELAY_MS,
+  SHOOTING_RESOLVE_DELAY_MS,
+  type DeploymentMode,
+  type OpponentMode,
+  type SceneMode
+} from "./app/config";
+import { UNIT_PANEL_CODEX, fallbackEquipmentFromUnit, portraitForModel } from "./app/codex";
+import { autoDeploy } from "./app/deployment";
+import { assaultResolutionSteps, assaultResolutionTimelineMs, defenderReactionSteps, defenderReactionTimelineMs, movedModelCount } from "./app/assault-timeline";
+import { extractAssaultRecap, extractShootingRecap, formatEventLine, type AssaultRecap, type ShootingRecap } from "./app/event-log";
+import {
+  assaultSubphase,
+  clampDestination,
+  clampMoveDestination,
+  deploymentOrder,
+  factionLabel,
+  hasUnresolvedAssaultFight,
+  isAiActiveTurn as computeAiActiveTurn,
+  isPointInDeploymentZone,
+  moveUnitTo,
+  unitLabel as resolveUnitLabel,
+  unitRoleSummary as summarizeUnitRoles,
+  unitWoundsRemaining as countUnitWoundsRemaining
+} from "./app/game-helpers";
 
 export function App() {
   const [state, setState] = useState<GameState>(() => createInitialState(42));
@@ -315,42 +56,17 @@ export function App() {
   const [winnerOwnerId, setWinnerOwnerId] = useState<string | null>(null);
   const [events, setEvents] = useState<string[]>([]);
   const [lastEvents, setLastEvents] = useState<Event[]>([]);
-  const [shootingRecap, setShootingRecap] = useState<{
-    attackerId: string;
-    targetId: string;
-    shots: number;
-    hits: number;
-    wounds: number;
-    savesMade: number;
-    savesFailed: number;
-    saveType: "armor" | "cover";
-    saveThreshold: number;
-    casualties: number;
-  } | null>(null);
+  const [shootingRecap, setShootingRecap] = useState<ShootingRecap | null>(null);
   const [hoveredUnit, setHoveredUnit] = useState<{ unitId: string; screenX: number; screenY: number } | null>(null);
   const [hoveredEquipmentId, setHoveredEquipmentId] = useState<string | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
-  const [assaultRecap, setAssaultRecap] = useState<{
-    attackerId: string;
-    defenderId: string;
-    attackerAttacks: number;
-    attackerHits: number;
-    attackerWounds: number;
-    attackerUnsaved: number;
-    defenderAttacks: number;
-    defenderHits: number;
-    defenderWounds: number;
-    defenderUnsaved: number;
-    winnerId: string | null;
-    loserId: string | null;
-    margin: number;
-    swept: boolean;
-  } | null>(null);
+  const [assaultRecap, setAssaultRecap] = useState<AssaultRecap | null>(null);
   const [shootingResolvePending, setShootingResolvePending] = useState(false);
   const [movementResolvePending, setMovementResolvePending] = useState(false);
   const [chargeResolvePending, setChargeResolvePending] = useState(false);
   const [meleeResolvePending, setMeleeResolvePending] = useState(false);
   const [assaultTransitionPending, setAssaultTransitionPending] = useState(false);
+  const [rendererAnimationsPending, setRendererAnimationsPending] = useState(false);
   const [topStepLabel, setTopStepLabel] = useState<string>("Movement: Awaiting order");
   const rng = useMemo(() => createRng(42), []);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -370,66 +86,25 @@ export function App() {
   const phaseRef = useRef<GameState["phase"]>(state.phase);
   const stateRef = useRef<GameState>(state);
   const modeRef = useRef<SceneMode>(mode);
+  const rendererAnimationsPendingRef = useRef(false);
   const deploymentQueueRef = useRef<string[]>(deploymentQueue);
   const deploymentIndexRef = useRef<number>(deploymentIndex);
   const topStepTimersRef = useRef<number[]>([]);
 
-  const unitLabel = (unitId: string | null | undefined, localState: GameState = stateRef.current): string => {
-    if (!unitId) {
-      return "none";
-    }
-    const unit = localState.units[unitId];
-    return unit ? unit.name : "Unknown unit";
-  };
+  const unitLabel = (unitId: string | null | undefined, localState: GameState = stateRef.current): string =>
+    resolveUnitLabel(unitId, localState);
 
-  const unitWoundsRemaining = (unitId: string | null | undefined, localState: GameState = stateRef.current): number => {
-    if (!unitId) {
-      return 0;
-    }
-    const unit = localState.units[unitId];
-    if (!unit) {
-      return 0;
-    }
-    return unit.models.reduce((total, model) => total + model.woundsRemaining, 0);
-  };
+  const unitWoundsRemaining = (unitId: string | null | undefined, localState: GameState = stateRef.current): number =>
+    countUnitWoundsRemaining(unitId, localState);
 
-  const unitRoleSummary = (unitId: string | null | undefined, localState: GameState = stateRef.current): string => {
-    if (!unitId) {
-      return "";
-    }
-    const unit = localState.units[unitId];
-    if (!unit) {
-      return "";
-    }
-    const counts = new Map<string, number>();
-    for (const model of unit.models) {
-      counts.set(model.role, (counts.get(model.role) ?? 0) + 1);
-    }
-    return Array.from(counts.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([role, count]) => `${role}:${count}`)
-      .join(", ");
-  };
+  const unitRoleSummary = (unitId: string | null | undefined, localState: GameState = stateRef.current): string =>
+    summarizeUnitRoles(unitId, localState);
 
   const isAiActiveTurn = (
     localState: GameState = stateRef.current,
     localMode: SceneMode = modeRef.current,
     localAiPlayerId: "player-1" | "player-2" | null = aiPlayerIdRef.current
-  ): boolean => {
-    if (localMode !== "battle" || localAiPlayerId === null) {
-      return false;
-    }
-
-    const pendingConsolidation = localState.pendingConsolidation;
-    if (pendingConsolidation) {
-      const consolidatingUnit = localState.units[pendingConsolidation.unitId];
-      if (consolidatingUnit && consolidatingUnit.modelsRemaining > 0) {
-        return consolidatingUnit.ownerId === localAiPlayerId;
-      }
-    }
-
-    return localState.activePlayerId === localAiPlayerId;
-  };
+  ): boolean => computeAiActiveTurn(localState, localMode, localAiPlayerId);
 
   const clearTopStepTimers = (): void => {
     for (const timer of topStepTimersRef.current) {
@@ -445,58 +120,20 @@ export function App() {
     topStepTimersRef.current.push(timer);
   };
 
-  const movedModelCount = (
-    beforeUnit: GameState["units"][string] | undefined,
-    afterUnit: GameState["units"][string] | undefined
-  ): number => {
-    if (!beforeUnit || !afterUnit) {
-      return 0;
+  const scheduleTimelineSteps = (steps: { delayMs: number; label: string }[]): void => {
+    clearTopStepTimers();
+    for (const step of steps) {
+      scheduleTopStep(step.delayMs, step.label);
     }
-    const beforeById = new Map(beforeUnit.models.map((model) => [model.id, model]));
-    let moved = 0;
-    for (const model of afterUnit.models) {
-      const before = beforeById.get(model.id);
-      if (!before) {
-        continue;
-      }
-      if (Math.hypot(model.pos.x - before.pos.x, model.pos.y - before.pos.y) > 1e-6) {
-        moved += 1;
-      }
-    }
-    return moved;
-  };
-
-  const defenderReactionTimelineMs = (beforeState: GameState, result: ActionResult): number => {
-    const enteredReaction = result.events.some(
-      (event) =>
-        event.type === "AssaultSubphaseChanged" &&
-        event.fromSubphase === "charge" &&
-        event.toSubphase === "defender_reaction"
-    );
-    if (!enteredReaction) {
-      return 0;
-    }
-    const movedUnitIds = result.events
-      .filter((event): event is Extract<Event, { type: "UnitMoved" }> => event.type === "UnitMoved")
-      .map((event) => event.unitId);
-    let cursorMs = 0;
-    for (const unitId of movedUnitIds) {
-      const movedModels = movedModelCount(beforeState.units[unitId], result.nextState.units[unitId]);
-      cursorMs += Math.max(MODEL_MOVE_DURATION_MS, movedModels * MODEL_MOVE_DURATION_MS);
-      cursorMs += ASSAULT_PHASE_GAP_MS;
-    }
-    return Math.max(DEFENDER_REACTION_SETTLE_MIN_MS, cursorMs);
   };
 
   const scheduleDefenderReactionSteps = (beforeState: GameState, result: ActionResult): number => {
-    const timelineMs = defenderReactionTimelineMs(beforeState, result);
-    if (timelineMs <= 0) {
+    const steps = defenderReactionSteps(beforeState, result);
+    if (steps.length === 0) {
       return 0;
     }
-    clearTopStepTimers();
-    scheduleTopStep(0, "Assault: Defender reaction");
-    scheduleTopStep(timelineMs, "Assault: Fight order selection");
-    return timelineMs;
+    scheduleTimelineSteps(steps);
+    return steps[steps.length - 1]?.delayMs ?? 0;
   };
 
   const armAiCooldownWake = (): void => {
@@ -512,42 +149,6 @@ export function App() {
       aiCooldownTimerRef.current = null;
       setAiScheduleTick((tick) => tick + 1);
     }, remainingMs);
-  };
-
-  const assaultResolutionTimelineMs = (beforeState: GameState, result: ActionResult): number => {
-    const meleeRound = result.events.find(
-      (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
-    );
-    if (!meleeRound) {
-      return 0;
-    }
-
-    const attackerBefore = beforeState.units[meleeRound.attackerId];
-    const defenderBefore = beforeState.units[meleeRound.defenderId];
-    const initiativeThresholds =
-      attackerBefore && defenderBefore
-        ? Array.from(
-            new Set<number>([
-              ...attackerBefore.models.map((model) => model.initiative ?? attackerBefore.initiative),
-              ...defenderBefore.models.map((model) => model.initiative ?? defenderBefore.initiative)
-            ])
-          ).sort((a, b) => b - a)
-        : [];
-
-    let cursorMs = 0;
-    if (initiativeThresholds.length > 0) {
-      cursorMs += Math.max(0, (initiativeThresholds.length - 1) * ASSAULT_INIT_GAP_MS);
-    }
-
-    cursorMs += ASSAULT_PHASE_GAP_MS;
-
-    const hasMorale = result.events.some((event) => event.type === "MoraleTested");
-    if (hasMorale) {
-      cursorMs += ASSAULT_PHASE_GAP_MS;
-    }
-    cursorMs += ASSAULT_PHASE_GAP_MS;
-
-    return cursorMs;
   };
 
   const aiPostActionDelayMs = (action: Action, beforeState: GameState, result: ActionResult): number => {
@@ -605,170 +206,11 @@ export function App() {
   };
 
   const scheduleAssaultResolutionSteps = (beforeState: GameState, result: ActionResult): void => {
-    const meleeRound = result.events.find(
-      (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
-    );
-    if (!meleeRound) {
+    const steps = assaultResolutionSteps(beforeState, result);
+    if (steps.length === 0) {
       return;
     }
-
-    clearTopStepTimers();
-    const attackerBefore = beforeState.units[meleeRound.attackerId];
-    const defenderBefore = beforeState.units[meleeRound.defenderId];
-    const initiativeThresholds =
-      attackerBefore && defenderBefore
-        ? Array.from(
-            new Set<number>([
-              ...attackerBefore.models.map((model) => model.initiative ?? attackerBefore.initiative),
-              ...defenderBefore.models.map((model) => model.initiative ?? defenderBefore.initiative)
-            ])
-          ).sort((a, b) => b - a)
-        : [];
-
-    let cursorMs = 0;
-    if (initiativeThresholds.length > 0) {
-      scheduleTopStep(cursorMs, `Assault: Initiative ${initiativeThresholds[0]} attacks`);
-      for (let index = 1; index < initiativeThresholds.length; index += 1) {
-        cursorMs += ASSAULT_INIT_GAP_MS;
-        const threshold = initiativeThresholds[index];
-        if (threshold === undefined) {
-          continue;
-        }
-        scheduleTopStep(cursorMs, `Assault: Initiative ${threshold} attacks`);
-      }
-    } else {
-      scheduleTopStep(cursorMs, "Assault: Initiative resolution");
-    }
-
-    cursorMs += ASSAULT_PHASE_GAP_MS;
-    scheduleTopStep(cursorMs, "Assault: Damage and model removal");
-
-    const hasMorale = result.events.some((event) => event.type === "MoraleTested");
-    const hasFallback = result.events.some((event) => event.type === "FallbackMoved");
-    const hasConsolidation = result.events.some((event) => event.type === "ConsolidationPending" || event.type === "Consolidated");
-    if (hasMorale) {
-      cursorMs += ASSAULT_PHASE_GAP_MS;
-      scheduleTopStep(cursorMs, "Assault: Morale");
-    }
-    if (hasFallback) {
-      cursorMs += ASSAULT_PHASE_GAP_MS;
-      scheduleTopStep(cursorMs, "Assault: Fleeing");
-    } else if (hasConsolidation) {
-      cursorMs += ASSAULT_PHASE_GAP_MS;
-      scheduleTopStep(cursorMs, "Assault: Consolidation");
-    } else {
-      cursorMs += ASSAULT_PHASE_GAP_MS;
-      scheduleTopStep(cursorMs, "Assault: Combat locked");
-    }
-  };
-
-  const isPointInDeploymentZone = (ownerId: string, point: { x: number; y: number }, board: GameState["board"]): boolean => {
-    const middle = board.width / 2;
-    if (ownerId === "player-1") {
-      return point.x >= DEPLOYMENT_PADDING && point.x <= middle - DEPLOYMENT_PADDING;
-    }
-    return point.x >= middle + DEPLOYMENT_PADDING && point.x <= board.width - DEPLOYMENT_PADDING;
-  };
-
-  const autoDeploy = (baseState: GameState): GameState => {
-    type DeployPlacement = {
-      id: string;
-      pos: { x: number; y: number };
-      radius: number;
-    };
-
-    const randomBetween = (min: number, max: number): number => min + Math.random() * (max - min);
-
-    const boundsForOwner = (ownerId: string, radius: number): { minX: number; maxX: number; minY: number; maxY: number } => {
-      const middle = baseState.board.width / 2;
-      const minY = DEPLOYMENT_PADDING + radius;
-      const maxY = baseState.board.height - DEPLOYMENT_PADDING - radius;
-      if (ownerId === "player-1") {
-        return {
-          minX: DEPLOYMENT_PADDING + radius,
-          maxX: middle - DEPLOYMENT_PADDING - radius,
-          minY,
-          maxY
-        };
-      }
-      return {
-        minX: middle + DEPLOYMENT_PADDING + radius,
-        maxX: baseState.board.width - DEPLOYMENT_PADDING - radius,
-        minY,
-        maxY
-      };
-    };
-
-    const hasRequiredSpacing = (
-      candidate: { x: number; y: number },
-      candidateRadius: number,
-      allies: DeployPlacement[],
-      enemies: DeployPlacement[]
-    ): boolean => {
-      for (const ally of allies) {
-        const minCenterDistance = candidateRadius + ally.radius + AUTO_DEPLOY_MIN_FRIENDLY_GAP_INCHES;
-        if (Math.hypot(candidate.x - ally.pos.x, candidate.y - ally.pos.y) < minCenterDistance) {
-          return false;
-        }
-      }
-      for (const enemy of enemies) {
-        const minCenterDistance = candidateRadius + enemy.radius + AUTO_DEPLOY_MIN_ENEMY_GAP_INCHES;
-        if (Math.hypot(candidate.x - enemy.pos.x, candidate.y - enemy.pos.y) <= minCenterDistance) {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    const placeOwnerUnits = (
-      nextState: GameState,
-      ownerId: "player-1" | "player-2",
-      enemyPlacements: DeployPlacement[]
-    ): { nextState: GameState; placements: DeployPlacement[] } | null => {
-      const units = Object.values(nextState.units)
-        .filter((unit) => unit.ownerId === ownerId)
-        .sort((a, b) => b.radius - a.radius || a.name.localeCompare(b.name));
-      const placements: DeployPlacement[] = [];
-      let working = nextState;
-      for (const unit of units) {
-        const bounds = boundsForOwner(ownerId, unit.radius);
-        if (bounds.maxX <= bounds.minX || bounds.maxY <= bounds.minY) {
-          return null;
-        }
-        let placed = false;
-        for (let attempt = 0; attempt < AUTO_DEPLOY_ATTEMPTS_PER_UNIT; attempt += 1) {
-          const candidate = {
-            x: randomBetween(bounds.minX, bounds.maxX),
-            y: randomBetween(bounds.minY, bounds.maxY)
-          };
-          if (!hasRequiredSpacing(candidate, unit.radius, placements, enemyPlacements)) {
-            continue;
-          }
-          placements.push({ id: unit.id, pos: candidate, radius: unit.radius });
-          working = moveUnitTo(working, unit.id, candidate);
-          placed = true;
-          break;
-        }
-        if (!placed) {
-          return null;
-        }
-      }
-      return { nextState: working, placements };
-    };
-
-    for (let restart = 0; restart < AUTO_DEPLOY_RESTART_ATTEMPTS; restart += 1) {
-      const player1Placed = placeOwnerUnits(baseState, "player-1", []);
-      if (!player1Placed) {
-        continue;
-      }
-      const player2Placed = placeOwnerUnits(player1Placed.nextState, "player-2", player1Placed.placements);
-      if (!player2Placed) {
-        continue;
-      }
-      return player2Placed.nextState;
-    }
-
-    return baseState;
+    scheduleTimelineSteps(steps);
   };
 
   const startMatch = (): void => {
@@ -789,6 +231,7 @@ export function App() {
     setShootingRecap(null);
     setAssaultRecap(null);
     setAiStatus("");
+    setRendererAnimationsPending(false);
     aiNextActionAtRef.current = 0;
     if (aiCooldownTimerRef.current !== null) {
       window.clearTimeout(aiCooldownTimerRef.current);
@@ -860,6 +303,10 @@ export function App() {
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
+
+  useEffect(() => {
+    rendererAnimationsPendingRef.current = rendererAnimationsPending;
+  }, [rendererAnimationsPending]);
 
   useEffect(() => {
     aiPlayerIdRef.current = aiPlayerId;
@@ -976,143 +423,21 @@ export function App() {
     setState(result.nextState);
     setLastEvents(result.events);
 
-    const lines = result.events.map((event) => {
-      if (event.type === "UnitMoved") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} -> (${event.to.x.toFixed(1)}, ${event.to.y.toFixed(1)})`;
-      }
-      if (event.type === "AdvanceDeclared") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} rolled ${event.roll}"`;
-      }
-      if (event.type === "DistanceMeasured") {
-        return `${event.type}: ${event.distance.toFixed(2)}"`;
-      }
-      if (event.type === "ActionRejected") {
-        return `${event.type}: ${event.reason}`;
-      }
-      if (event.type === "SelectionCleared") {
-        return "SelectionCleared";
-      }
-      if (event.type === "PhaseChanged") {
-        return `${event.type}: ${event.fromPhase} -> ${event.toPhase} (T${event.turnNumber}, ${factionLabel(event.activePlayerId)})`;
-      }
-      if (event.type === "AssaultSubphaseChanged") {
-        return `${event.type}: ${event.fromSubphase} -> ${event.toSubphase}`;
-      }
-      if (event.type === "UnitShootingModeSet") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} -> ${event.mode === "sidearm" ? "sidearm" : "default"}`;
-      }
-      if (event.type === "PileInMoved") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} -> ${unitLabel(event.towardUnitId, result.nextState)} (${event.movedDistance.toFixed(2)}")`;
-      }
-      if (event.type === "ShootingDeclared") {
-        return `${event.type}: ${unitLabel(event.attackerId, result.nextState)} -> ${unitLabel(event.targetId, result.nextState)} (${event.distance.toFixed(2)}")`;
-      }
-      if (event.type === "TemplateResolved") {
-        return `${event.type}: ${event.templateKind} ${event.hits} hit(s), scatter ${event.scatterDistance.toFixed(2)}"`;
-      }
-      if (event.type === "ToHitResolved") {
-        return `${event.type}: ${event.hits}/${event.shots} @${event.threshold}+`;
-      }
-      if (event.type === "ToWoundResolved") {
-        return `${event.type}: ${event.wounds}/${event.hits} @${event.threshold}+`;
-      }
-      if (event.type === "SavesResolved") {
-        return `${event.type}: ${event.successes} saved, ${event.failed} failed (${event.saveType} ${event.threshold}+)`;
-      }
-      if (event.type === "CasualtiesApplied") {
-        return `${event.type}: ${unitLabel(event.targetId, result.nextState)} -${event.removed} (${event.beforeModels} -> ${event.afterModels})`;
-      }
-      if (event.type === "DiceRolled") {
-        return `${event.type}(${event.stage}): [${event.rolls.join(", ")}]`;
-      }
-      if (event.type === "MoraleTested") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} Ld${event.leadership} roll ${event.total} (${event.passed ? "pass" : "fail"})`;
-      }
-      if (event.type === "FallbackMoved") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} ${event.distance.toFixed(1)}" (${event.reason})`;
-      }
-      if (event.type === "RegroupTested") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} Ld${event.leadership} roll ${event.total} (${event.passed ? "pass" : "fail"})`;
-      }
-      if (event.type === "Regrouped") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)}`;
-      }
-      if (event.type === "ChargeDeclared") {
-        return `${event.type}: ${unitLabel(event.chargerId, result.nextState)} -> ${unitLabel(event.targetId, result.nextState)}`;
-      }
-      if (event.type === "ChargeResolved") {
-        return `${event.type}: ${unitLabel(event.chargerId, result.nextState)} ${event.success ? "success" : "failed"} (${event.movedDistance.toFixed(2)}")`;
-      }
-      if (event.type === "ConsolidationPending") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} up to ${event.maxDistance.toFixed(1)}"`;
-      }
-      if (event.type === "MeleeInitiativeStepResolved") {
-        return `${event.type}: I${event.initiative} ${unitLabel(event.attackerId, result.nextState)} dealt ${event.attackerUnsavedInflicted} to ${unitLabel(event.defenderId, result.nextState)}; ${unitLabel(event.defenderId, result.nextState)} dealt ${event.defenderUnsavedInflicted} to ${unitLabel(event.attackerId, result.nextState)}`;
-      }
-      if (event.type === "MeleeRoundResolved") {
-        return `${event.type}: ${unitLabel(event.attackerId, result.nextState)} ${event.attackerUnsaved} / ${unitLabel(event.defenderId, result.nextState)} ${event.defenderUnsaved}`;
-      }
-      if (event.type === "CombatResolved") {
-        return `${event.type}: winner ${unitLabel(event.winnerId, result.nextState)}, margin ${event.margin}`;
-      }
-      if (event.type === "SweepingAdvanceResolved") {
-        return `${event.type}: ${unitLabel(event.winnerId, result.nextState)} ${event.loserDestroyed ? "destroyed" : "failed to catch"} ${unitLabel(event.loserId, result.nextState)}`;
-      }
-      if (event.type === "Consolidated") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} ${event.distance.toFixed(2)}"`;
-      }
-      if (event.type === "CoherencyChecked") {
-        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} ${event.coherent ? "ok" : "broken"} (${event.components} groups)`;
-      }
-      return event.type;
-    });
-
-    const toHit = result.events.find((event): event is Extract<Event, { type: "ToHitResolved" }> => event.type === "ToHitResolved");
-    const toWound = result.events.find((event): event is Extract<Event, { type: "ToWoundResolved" }> => event.type === "ToWoundResolved");
-    const saves = result.events.find((event): event is Extract<Event, { type: "SavesResolved" }> => event.type === "SavesResolved");
-    const casualties = result.events.find(
-      (event): event is Extract<Event, { type: "CasualtiesApplied" }> => event.type === "CasualtiesApplied"
+    const lines = result.events.map((event) =>
+      formatEventLine(event, result.nextState, {
+        factionLabel,
+        unitLabel: resolveUnitLabel
+      })
     );
 
-    if (toHit && toWound && saves && casualties) {
-      setShootingRecap({
-        attackerId: toHit.attackerId,
-        targetId: toHit.targetId,
-        shots: toHit.shots,
-        hits: toHit.hits,
-        wounds: toWound.wounds,
-        savesMade: saves.successes,
-        savesFailed: saves.failed,
-        saveType: saves.saveType,
-        saveThreshold: saves.threshold,
-        casualties: casualties.removed
-      });
+    const shootingResult = extractShootingRecap(result.events);
+    if (shootingResult) {
+      setShootingRecap(shootingResult);
     }
 
-    const meleeRound = result.events.find(
-      (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
-    );
-    const combat = result.events.find((event): event is Extract<Event, { type: "CombatResolved" }> => event.type === "CombatResolved");
-    const sweeping = result.events.find(
-      (event): event is Extract<Event, { type: "SweepingAdvanceResolved" }> => event.type === "SweepingAdvanceResolved"
-    );
-    if (meleeRound && combat) {
-      setAssaultRecap({
-        attackerId: meleeRound.attackerId,
-        defenderId: meleeRound.defenderId,
-        attackerAttacks: meleeRound.attackerAttacks,
-        attackerHits: meleeRound.attackerHits,
-        attackerWounds: meleeRound.attackerWounds,
-        attackerUnsaved: meleeRound.attackerUnsaved,
-        defenderAttacks: meleeRound.defenderAttacks,
-        defenderHits: meleeRound.defenderHits,
-        defenderWounds: meleeRound.defenderWounds,
-        defenderUnsaved: meleeRound.defenderUnsaved,
-        winnerId: combat.winnerId,
-        loserId: combat.loserId,
-        margin: combat.margin,
-        swept: Boolean(sweeping?.loserDestroyed)
-      });
+    const assaultResult = extractAssaultRecap(result.events);
+    if (assaultResult) {
+      setAssaultRecap(assaultResult);
     }
 
     if (action.type === "EndPhase") {
@@ -1370,8 +695,10 @@ export function App() {
       movementResolvePending ||
       chargeResolvePending ||
       meleeResolvePending ||
-      assaultTransitionPending
+      assaultTransitionPending ||
+      rendererAnimationsPending
     ) {
+      setAiStatus("AI waiting for animations...");
       return;
     }
     if (aiBusyRef.current) {
@@ -1410,6 +737,7 @@ export function App() {
     meleeResolvePending,
     mode,
     movementResolvePending,
+    rendererAnimationsPending,
     shootingResolvePending,
     state,
     aiScheduleTick
@@ -1443,7 +771,8 @@ export function App() {
       moveResolveTimerRef.current !== null ||
       chargeResolveTimerRef.current !== null ||
       meleeResolveTimerRef.current !== null ||
-      assaultTransitionTimerRef.current !== null
+      assaultTransitionTimerRef.current !== null ||
+      rendererAnimationsPendingRef.current
     ) {
       return;
     }
@@ -1601,7 +930,8 @@ export function App() {
             moveResolveTimerRef.current !== null ||
             chargeResolveTimerRef.current !== null ||
             meleeResolveTimerRef.current !== null ||
-            assaultTransitionTimerRef.current !== null
+            assaultTransitionTimerRef.current !== null ||
+            rendererAnimationsPendingRef.current
           ) {
             return;
           }
@@ -1654,6 +984,9 @@ export function App() {
           if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdRef.current)) {
             return;
           }
+          if (rendererAnimationsPendingRef.current) {
+            return;
+          }
           if (stateRef.current.pendingAdvance) {
             return;
           }
@@ -1691,6 +1024,9 @@ export function App() {
             return;
           }
           setHoveredUnit({ unitId, screenX, screenY });
+        },
+        onAnimationStateChange: (isAnimating) => {
+          setRendererAnimationsPending(isAnimating);
         }
       },
       state
@@ -1706,11 +1042,23 @@ export function App() {
     rendererRef.current?.updateState(state, lastEvents, {
       mode,
       deployedUnitIds,
-      showDeploymentZones: mode === "start" || mode === "deploy"
+      showDeploymentZones: mode === "start" || mode === "deploy",
+      suppressRuler: rendererAnimationsPending
     });
-  }, [state, lastEvents, mode, deployedUnitIds]);
+  }, [state, lastEvents]);
+
+  useEffect(() => {
+    rendererRef.current?.updateState(state, [], {
+      mode,
+      deployedUnitIds,
+      showDeploymentZones: mode === "start" || mode === "deploy",
+      suppressRuler: rendererAnimationsPending
+    });
+  }, [mode, deployedUnitIds, rendererAnimationsPending]);
 
   const selectedUnit = state.selectedUnitId ? state.units[state.selectedUnitId] : null;
+  const selectedVehicleState = selectedUnit?.vehicleState ?? null;
+  const selectedIsVehicle = Boolean(selectedUnit?.vehicleArmor && selectedVehicleState);
   const selectedUnitCodex = selectedUnit ? UNIT_PANEL_CODEX[selectedUnit.unitDefId] ?? null : null;
   const selectedPortrait = selectedUnit ? portraitForModel(selectedUnit, selectedModelId) ?? selectedUnitCodex ?? null : null;
   const selectedInventory = selectedUnit ? selectedUnitCodex?.equipment ?? fallbackEquipmentFromUnit(selectedUnit) : [];
@@ -1737,6 +1085,8 @@ export function App() {
   const assaultStep = assaultSubphase(state);
   const pendingLabel = state.pendingAdvance
     ? `Advance pending: move ${unitLabel(state.pendingAdvance.unitId, state)} up to ${state.pendingAdvance.maxDistance}".`
+    : rendererAnimationsPending
+      ? "Animation in progress..."
     : shootingResolvePending
       ? "Resolving shooting..."
       : movementResolvePending
@@ -1762,6 +1112,17 @@ export function App() {
         selectedUnit.status.hasFought ? "Fought" : null
       ].filter((value): value is string => Boolean(value))
     : [];
+  const selectedVehicleDamage = selectedVehicleState
+    ? [
+        selectedVehicleState.shaken ? "Shaken" : null,
+        selectedVehicleState.stunned ? "Stunned" : null,
+        selectedVehicleState.immobilized ? "Immobilized" : null,
+        selectedVehicleState.weapons.length === 0 ? "Weapon Destroyed" : null,
+        selectedVehicleState.destroyedMode === "wrecked" ? "Wrecked" : null,
+        selectedVehicleState.destroyedMode === "explodes" ? "Explodes" : null
+      ].filter((value): value is string => Boolean(value))
+    : [];
+  const selectedDamageLabel = selectedIsVehicle ? (selectedVehicleDamage.length > 0 ? selectedVehicleDamage.join(", ") : "Operational") : null;
   const advancePendingForSelected =
     selectedUnit && state.pendingAdvance && state.pendingAdvance.unitId === selectedUnit.id ? state.pendingAdvance : null;
   const advanceDeclareLegal =
@@ -1775,7 +1136,8 @@ export function App() {
     Boolean(pendingLabel) ||
     aiTurn ||
     !advanceDeclareLegal.ok ||
-    state.pendingAdvance !== null;
+    state.pendingAdvance !== null ||
+    rendererAnimationsPending;
   const advanceActionHint = advancePendingForSelected
     ? `Advance rolled ${advancePendingForSelected.maxDistance}". Click the board to complete this move now.`
     : advanceDeclareLegal.ok
@@ -1794,7 +1156,8 @@ export function App() {
     Boolean(state.pendingCharge) ||
     Boolean(state.pendingConsolidation) ||
     Boolean(pendingLabel) ||
-    aiTurn;
+    aiTurn ||
+    rendererAnimationsPending;
   const chargeActionHint = !selectedUnit
     ? "Select a unit first."
     : assaultStep !== "charge"
@@ -1816,8 +1179,9 @@ export function App() {
     aiTurn ||
     Boolean(state.pendingShooting) ||
     Boolean(state.pendingAdvance) ||
-    Boolean(pendingLabel);
-  const tacticalShootingModeLabel = selectedUnit?.shootingMode === "sidearm" ? "Pistols" : "Boltguns";
+    Boolean(pendingLabel) ||
+    rendererAnimationsPending;
+  const tacticalShootingModeLabel = selectedUnit?.shootingMode === "sidearm" ? "Assault mode" : "Rapid Fire mode";
   const endPhaseButtonLabel =
     mode === "battle" && state.phase === "assault" && assaultStep === "charge" ? "End Charge Subphase" : "End Phase";
   const endPhaseDisabled =
@@ -1825,7 +1189,8 @@ export function App() {
     Boolean(pendingLabel) ||
     aiTurn ||
     Boolean(state.pendingAdvance) ||
-    unresolvedAssaultFight;
+    unresolvedAssaultFight ||
+    rendererAnimationsPending;
 
   const handleAdvanceClick = (): void => {
     if (!selectedUnit || advanceActionDisabled) {
@@ -1978,6 +1343,21 @@ export function App() {
                 {state.units[hoveredUnit.unitId]?.armorSave}+
               </div>
             )}
+            {state.units[hoveredUnit.unitId]?.vehicleState ? (
+              <div>
+                Vehicle Damage:{" "}
+                {[
+                  state.units[hoveredUnit.unitId]?.vehicleState?.shaken ? "Shaken" : null,
+                  state.units[hoveredUnit.unitId]?.vehicleState?.stunned ? "Stunned" : null,
+                  state.units[hoveredUnit.unitId]?.vehicleState?.immobilized ? "Immobilized" : null,
+                  state.units[hoveredUnit.unitId]?.vehicleState?.weapons?.length === 0 ? "Weapon Destroyed" : null,
+                  state.units[hoveredUnit.unitId]?.vehicleState?.destroyedMode === "wrecked" ? "Wrecked" : null,
+                  state.units[hoveredUnit.unitId]?.vehicleState?.destroyedMode === "explodes" ? "Explodes" : null
+                ]
+                  .filter((value): value is string => Boolean(value))
+                  .join(", ") || "None"}
+              </div>
+            ) : null}
             <div>
               Weapon: {state.units[hoveredUnit.unitId]?.weapon.id} ({state.units[hoveredUnit.unitId]?.weapon.type})
             </div>
@@ -2012,16 +1392,20 @@ export function App() {
               <span>Strength</span>
               <strong>{selectedUnit?.strength ?? "-"}</strong>
             </div>
-            <div className="stat-cell">
-              <span>Toughness</span>
-              <strong>
-                {selectedUnit ? (selectedUnit.toughnessBase ? `${selectedUnit.toughnessBase}(${selectedUnit.toughness})` : selectedUnit.toughness) : "-"}
-              </strong>
-            </div>
-            <div className="stat-cell">
-              <span>Wounds</span>
-              <strong>{selectedUnit?.woundsPerModel ?? "-"}</strong>
-            </div>
+            {selectedIsVehicle ? null : (
+              <div className="stat-cell">
+                <span>Toughness</span>
+                <strong>
+                  {selectedUnit ? (selectedUnit.toughnessBase ? `${selectedUnit.toughnessBase}(${selectedUnit.toughness})` : selectedUnit.toughness) : "-"}
+                </strong>
+              </div>
+            )}
+            {selectedIsVehicle ? null : (
+              <div className="stat-cell">
+                <span>Wounds</span>
+                <strong>{selectedUnit?.woundsPerModel ?? "-"}</strong>
+              </div>
+            )}
             <div className="stat-cell">
               <span>Initiative</span>
               <strong>{selectedUnit?.initiative ?? "-"}</strong>
@@ -2030,14 +1414,18 @@ export function App() {
               <span>Attacks</span>
               <strong>{selectedUnit?.attacksPerModel ?? "-"}</strong>
             </div>
-            <div className="stat-cell">
-              <span>Leadership</span>
-              <strong>{selectedUnit?.leadership ?? "-"}</strong>
-            </div>
-            <div className="stat-cell">
-              <span>Save</span>
-              <strong>{selectedUnit ? `${selectedUnit.armorSave}+` : "-"}</strong>
-            </div>
+            {selectedIsVehicle ? null : (
+              <div className="stat-cell">
+                <span>Leadership</span>
+                <strong>{selectedUnit?.leadership ?? "-"}</strong>
+              </div>
+            )}
+            {selectedIsVehicle ? null : (
+              <div className="stat-cell">
+                <span>Save</span>
+                <strong>{selectedUnit ? `${selectedUnit.armorSave}+` : "-"}</strong>
+              </div>
+            )}
             <div className="stat-cell">
               <span>Models</span>
               <strong>{selectedUnit?.modelsRemaining ?? "-"}</strong>
@@ -2049,6 +1437,12 @@ export function App() {
               <div>Side {selectedUnit.vehicleArmor.side}</div>
               <div>Rear {selectedUnit.vehicleArmor.rear}</div>
             </div>
+          ) : null}
+          {selectedIsVehicle ? (
+            <>
+              <div className="hud-label">Vehicle Damage</div>
+              <div>{selectedVehicleDamage.length > 0 ? selectedVehicleDamage.join(", ") : "None"}</div>
+            </>
           ) : null}
           <div className="hud-label">Special Rules</div>
           <div className="rules-list">
@@ -2102,15 +1496,24 @@ export function App() {
           </div>
           <div className="hud-selected">
             <div className="hud-value hud-unit-name">{unitLabel(state.selectedUnitId, state)}</div>
-            <div className="wounds-row">
-              <span>Wounds</span>
-              <span>
-                {selectedCurrentWounds}/{selectedTotalWounds}
-              </span>
-            </div>
-            <div className="wounds-bar" aria-label="wounds bar">
-              <div className="wounds-bar-fill" style={{ width: `${woundsPercent}%` }} />
-            </div>
+            {selectedIsVehicle ? (
+              <div className="wounds-row">
+                <span>Damage</span>
+                <span>{selectedDamageLabel}</span>
+              </div>
+            ) : (
+              <>
+                <div className="wounds-row">
+                  <span>Wounds</span>
+                  <span>
+                    {selectedCurrentWounds}/{selectedTotalWounds}
+                  </span>
+                </div>
+                <div className="wounds-bar" aria-label="wounds bar">
+                  <div className="wounds-bar-fill" style={{ width: `${woundsPercent}%` }} />
+                </div>
+              </>
+            )}
           </div>
           </section>
           <section className="hud-loadout">
@@ -2123,11 +1526,8 @@ export function App() {
                 onClick={handleToggleTacticalShootingMode}
                 disabled={tacticalSidearmToggleDisabled}
               >
-                Tactical Shooting Mode: {tacticalShootingModeLabel}
+                Shooting Profile: {tacticalShootingModeLabel}
               </button>
-              <div className="hud-actions-note">
-                Boltguns (Rapid Fire) are default. Switch to pistols to keep charge eligibility after shooting.
-              </div>
             </>
           ) : null}
           <div className="inventory-grid">

@@ -76,6 +76,16 @@ export interface UnitState {
     side: number;
     rear: number;
   };
+  vehicleState?: {
+    openTopped: boolean;
+    isWalker: boolean;
+    destroyedMode: "wrecked" | "explodes" | null;
+    immobilized: boolean;
+    shaken: boolean;
+    stunned: boolean;
+    weapons: string[];
+    movedInPreviousMovementPhase: number;
+  };
   weapon: WeaponProfile;
   shootingMode: UnitShootingMode;
   engagedWith: string[];
@@ -294,11 +304,36 @@ export type Event =
     }
   | {
       type: "DiceRolled";
-      stage: "to_hit" | "to_wound" | "saves";
+      stage: "to_hit" | "to_wound" | "saves" | "armor_penetration" | "vehicle_damage";
       attackerId: string;
       targetId: string;
       rolls: number[];
       threshold: number;
+    }
+  | {
+      type: "VehicleHitResolved";
+      attackerId: string;
+      targetId: string;
+      hits: number;
+      glancingHits: number;
+      penetratingHits: number;
+      armorValue: number;
+      facing: "front" | "side" | "rear";
+    }
+  | {
+      type: "VehicleDamageResolved";
+      attackerId: string;
+      targetId: string;
+      hitKind: "glancing" | "penetrating";
+      roll: number;
+      modifier: number;
+      modifiedRoll: number;
+      result: "shaken" | "stunned" | "weapon_destroyed" | "immobilized" | "wrecked" | "explodes";
+    }
+  | {
+      type: "VehicleWeaponDestroyed";
+      targetId: string;
+      weaponId: string;
     }
   | {
       type: "ToHitResolved";
@@ -324,6 +359,7 @@ export type Event =
       threshold: number;
       successes: number;
       failed: number;
+      instantDeathFailed?: number;
     }
   | {
       type: "CasualtiesApplied";
@@ -365,6 +401,7 @@ export type Event =
       type: "ModelCasualtiesAllocated";
       targetId: string;
       removedModelIds: string[];
+      instantDeathModelIds?: string[];
       method: "nearest_to_source";
     }
   | {
@@ -397,10 +434,12 @@ export type Event =
       attackerHits: number;
       attackerWounds: number;
       attackerUnsaved: number;
+      attackerInstantDeath?: number;
       defenderAttacks: number;
       defenderHits: number;
       defenderWounds: number;
       defenderUnsaved: number;
+      defenderInstantDeath?: number;
     }
   | {
       type: "MeleeInitiativeStepResolved";
@@ -412,12 +451,14 @@ export type Event =
       attackerHits: number;
       attackerWounds: number;
       attackerUnsavedInflicted: number;
+      attackerInstantDeathInflicted?: number;
       attackerRemovedModelIds: string[];
       defenderStrikers: number;
       defenderAttacks: number;
       defenderHits: number;
       defenderWounds: number;
       defenderUnsavedInflicted: number;
+      defenderInstantDeathInflicted?: number;
       defenderRemovedModelIds: string[];
     }
   | {

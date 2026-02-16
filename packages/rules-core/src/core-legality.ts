@@ -366,6 +366,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     if (actor.status.locked) {
       return { ok: false, reason: "Locked units cannot make normal moves." };
     }
+    if (actor.vehicleState?.stunned) {
+      return { ok: false, reason: "Stunned vehicles cannot move this turn." };
+    }
 
     if (!isFinitePoint(action.to)) {
       return { ok: false, reason: "Destination is not finite." };
@@ -408,6 +411,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     if (actor.status.locked) {
       return { ok: false, reason: "Locked units cannot advance." };
     }
+    if (actor.vehicleState?.stunned) {
+      return { ok: false, reason: "Stunned vehicles cannot move this turn." };
+    }
 
     return { ok: true };
   }
@@ -419,6 +425,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
 
     if (actor.status.hasShot) {
       return { ok: false, reason: "Attacker already shot this turn." };
+    }
+    if (actor.vehicleState?.stunned || actor.vehicleState?.shaken) {
+      return { ok: false, reason: "Vehicle may not shoot this turn." };
     }
 
     if (actor.status.fallingBack) {
@@ -488,6 +497,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
 
   if (actor.status.locked) {
     return { ok: false, reason: "Locked units cannot declare new charges." };
+  }
+  if (actor.vehicleState?.stunned) {
+    return { ok: false, reason: "Stunned vehicles cannot move this turn." };
   }
   if (actor.status.hasRun) {
     return { ok: false, reason: "Units that advanced cannot charge this assault phase." };

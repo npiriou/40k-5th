@@ -61,6 +61,7 @@
 - Shooting effects:
   - beam flash on declaration
   - template overlays for flame/blast template resolution
+  - damage popups show `-1` per unsaved wound; Instant Death wounds render as `-1 💀`
   - short resolve delay in web app so shooting effects play before state update
 
 ---
@@ -74,6 +75,10 @@ Renderer emits:
 - selection changes (unit id)
 - world positions (destination points)
 - "intent" objects (move intent, shoot intent)
+- animation busy/idle transitions (`onAnimationStateChange`) so the app can gate input/AI until FX complete
+
+Presentation inputs:
+- `suppressRuler` can be set by the app to temporarily hide ruler/ghost previews while combat animations resolve
 
 It must not:
 - compute legality
