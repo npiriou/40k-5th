@@ -1,0 +1,356 @@
+import { distance } from "@aobr/shared";
+import type { Action, ActionLegalResult, GameState } from "./types";
+import {
+  MAX_CHARGE_DISTANCE_INCHES,
+  MOVE_DISTANCE_CAP_INCHES,
+  activeModels,
+  contactDistance,
+  maxRangeForAttack,
+  minModelEdgeDistance,
+  hasLineOfSight,
+  isFinitePoint,
+  shotCountForAttackModelsVsTarget,
+  withUnitPosition
+} from "./core-helpers";
+
+function clampMoveDistance(from: { x: number; y: number }, to: { x: number; y: number }, maxDistance: number): { x: number; y: number } {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= maxDistance || dist <= 1e-9) {
+    return { ...to };
+  }
+  const factor = maxDistance / dist;
+  return {
+    x: from.x + dx * factor,
+    y: from.y + dy * factor
+  };
+}
+
+function isModelOverlap(
+  a: { x: number; y: number; baseRadius: number },
+  b: { x: number; y: number; baseRadius: number }
+): boolean {
+  const centerDistance = distance(a, b);
+  return centerDistance < a.baseRadius + b.baseRadius - 1e-6;
+}
+
+function modelEdgeDistance(
+  a: { x: number; y: number; baseRadius: number },
+  b: { x: number; y: number; baseRadius: number }
+): number {
+  return distance(a, b) - (a.baseRadius + b.baseRadius);
+}
+
+function validateNoOverlapAndEnemyGap(
+  state: GameState,
+  movedUnitId: string,
+  movedTo: { x: number; y: number },
+  enforceEnemyOneInchGap: boolean
+): ActionLegalResult {
+  const unit = state.units[movedUnitId];
+  if (!unit) {
+    return { ok: false, reason: "Unit does not exist." };
+  }
+  const moved = withUnitPosition(unit, movedTo);
+  for (const other of Object.values(state.units)) {
+    if (other.id === moved.id || other.modelsRemaining <= 0) {
+      continue;
+    }
+    const enemy = other.ownerId !== moved.ownerId;
+    for (const movedModel of activeModels(moved)) {
+      for (const otherModel of activeModels(other)) {
+        const a = { x: movedModel.pos.x, y: movedModel.pos.y, baseRadius: movedModel.baseRadius };
+        const b = { x: otherModel.pos.x, y: otherModel.pos.y, baseRadius: otherModel.baseRadius };
+        if (isModelOverlap(a, b)) {
+          return { ok: false, reason: "Move would overlap another model." };
+        }
+        if (enforceEnemyOneInchGap && enemy && modelEdgeDistance(a, b) < 1 - 1e-6) {
+          return { ok: false, reason: "Move would end within 1\" of an enemy model outside assault." };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function isActionLegal(state: GameState, action: Action): ActionLegalResult {
+  if (action.type === "SelectUnit") {
+    return state.units[action.unitId] ? { ok: true } : { ok: false, reason: "Unit does not exist." };
+  }
+
+  if (action.type === "ClearSelection") {
+    return { ok: true };
+  }
+
+  if (action.type === "EndPhase") {
+    return { ok: true };
+  }
+
+  if (action.type === "ResolveShooting") {
+    if (state.phase !== "shooting") {
+      return { ok: false, reason: "ResolveShooting is only legal during shooting phase." };
+    }
+    if (!state.pendingShooting) {
+      return { ok: false, reason: "No pending shooting declaration." };
+    }
+    if (state.pendingShooting.attackerId !== action.attackerId) {
+      return { ok: false, reason: "ResolveShooting attacker does not match pending declaration." };
+    }
+    return { ok: true };
+  }
+
+  if (action.type === "ConsolidateUnit") {
+    if (state.phase !== "assault") {
+      return { ok: false, reason: "ConsolidateUnit is only legal during assault phase." };
+    }
+    const pending = state.pendingConsolidation;
+    if (!pending) {
+      return { ok: false, reason: "No pending consolidation." };
+    }
+    if (pending.unitId !== action.unitId) {
+      return { ok: false, reason: "ConsolidateUnit unit does not match pending consolidation." };
+    }
+    const unit = state.units[action.unitId];
+    if (!unit) {
+      return { ok: false, reason: "Unit does not exist." };
+    }
+    if (unit.modelsRemaining <= 0) {
+      return { ok: false, reason: "Unit has no remaining models." };
+    }
+    if (!isFinitePoint(action.to)) {
+      return { ok: false, reason: "Destination is not finite." };
+    }
+    if (action.to.x < 0 || action.to.y < 0 || action.to.x > state.board.width || action.to.y > state.board.height) {
+      return { ok: false, reason: "Destination is outside board bounds." };
+    }
+    const d = distance(unit.pos, action.to);
+    if (d > pending.maxDistance) {
+      return { ok: false, reason: `Consolidation exceeds ${pending.maxDistance}" maximum.` };
+    }
+    const overlapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, action.to, false);
+    if (!overlapCheck.ok) {
+      return overlapCheck;
+    }
+    return { ok: true };
+  }
+
+  if (action.type === "ResolveCharge") {
+    if (state.phase !== "assault") {
+      return { ok: false, reason: "ResolveCharge is only legal during assault phase." };
+    }
+    if (state.pendingConsolidation) {
+      return { ok: false, reason: "Resolve pending consolidation first." };
+    }
+    if (!state.pendingCharge) {
+      return { ok: false, reason: "No pending charge declaration." };
+    }
+    if (state.pendingCharge.chargerId !== action.chargerId) {
+      return { ok: false, reason: "ResolveCharge charger does not match pending declaration." };
+    }
+    return { ok: true };
+  }
+
+  if (action.type === "ResolveMelee") {
+    if (state.phase !== "assault") {
+      return { ok: false, reason: "ResolveMelee is only legal during assault phase." };
+    }
+    if (state.pendingConsolidation) {
+      return { ok: false, reason: "Resolve pending consolidation first." };
+    }
+    const attacker = state.units[action.attackerId];
+    if (!attacker) {
+      return { ok: false, reason: "Attacker unit does not exist." };
+    }
+    if (attacker.ownerId !== state.activePlayerId) {
+      return { ok: false, reason: "Unit is not controlled by the active player." };
+    }
+    if (attacker.modelsRemaining <= 0) {
+      return { ok: false, reason: "Unit has no remaining models." };
+    }
+    if (attacker.status.hasFought) {
+      return { ok: false, reason: "Unit has already fought this assault phase." };
+    }
+
+    if (state.pendingMelee) {
+      if (state.pendingMelee.attackerId !== action.attackerId) {
+        return { ok: false, reason: "ResolveMelee attacker does not match pending melee." };
+      }
+      return { ok: true };
+    }
+
+    if (!attacker.status.locked) {
+      return { ok: false, reason: "Unit is not locked in combat." };
+    }
+
+    const hasEngagedEnemy = attacker.engagedWith.some((enemyId) => {
+      const enemy = state.units[enemyId];
+      return Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== attacker.ownerId);
+    });
+    if (!hasEngagedEnemy) {
+      return { ok: false, reason: "Locked unit has no engaged enemy to fight." };
+    }
+    return { ok: true };
+  }
+
+  const actorId =
+    action.type === "MoveUnit"
+      ? action.unitId
+      : action.type === "DeclareShooting"
+        ? action.attackerId
+        : action.chargerId;
+  const actor = state.units[actorId];
+  if (!actor) {
+    return { ok: false, reason: "Unit does not exist." };
+  }
+
+  if (actor.ownerId !== state.activePlayerId) {
+    return { ok: false, reason: "Unit is not controlled by the active player." };
+  }
+
+  if (actor.modelsRemaining <= 0) {
+    return { ok: false, reason: "Unit has no remaining models." };
+  }
+
+  if (action.type === "MoveUnit") {
+    if (state.phase !== "movement") {
+      return { ok: false, reason: "MoveUnit is only legal during movement phase." };
+    }
+
+    if (actor.status.hasMoved) {
+      return { ok: false, reason: "Unit has already moved this movement phase." };
+    }
+
+    if (actor.status.fallingBack) {
+      return { ok: false, reason: "Falling back units cannot make normal moves." };
+    }
+    if (actor.status.locked) {
+      return { ok: false, reason: "Locked units cannot make normal moves." };
+    }
+
+    if (!isFinitePoint(action.to)) {
+      return { ok: false, reason: "Destination is not finite." };
+    }
+
+    if (action.to.x < 0 || action.to.y < 0 || action.to.x > state.board.width || action.to.y > state.board.height) {
+      return { ok: false, reason: "Destination is outside board bounds." };
+    }
+
+    const clampedTo = clampMoveDistance(actor.pos, action.to, MOVE_DISTANCE_CAP_INCHES);
+    const overlapAndGapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, clampedTo, true);
+    if (!overlapAndGapCheck.ok) {
+      return overlapAndGapCheck;
+    }
+
+    return { ok: true };
+  }
+
+  if (action.type === "DeclareShooting") {
+    if (state.phase !== "shooting") {
+      return { ok: false, reason: "DeclareShooting is only legal during shooting phase." };
+    }
+
+    if (actor.status.hasShot) {
+      return { ok: false, reason: "Attacker already shot this turn." };
+    }
+
+    if (actor.status.fallingBack) {
+      return { ok: false, reason: "Falling back units cannot shoot." };
+    }
+
+    if (actor.status.locked) {
+      return { ok: false, reason: "Locked units cannot shoot." };
+    }
+
+    const target = state.units[action.targetId];
+    if (!target) {
+      return { ok: false, reason: "Target unit does not exist." };
+    }
+
+    if (target.ownerId === actor.ownerId) {
+      return { ok: false, reason: "Cannot target a friendly unit." };
+    }
+
+    if (target.modelsRemaining <= 0) {
+      return { ok: false, reason: "Target has no remaining models." };
+    }
+    if (target.status.locked) {
+      return { ok: false, reason: "Cannot target a unit locked in close combat." };
+    }
+
+    const shotDistance = minModelEdgeDistance(actor, target);
+    if (shotDistance > maxRangeForAttack(actor)) {
+      return { ok: false, reason: "Target is out of range." };
+    }
+
+    if (shotCountForAttackModelsVsTarget(actor, target) <= 0) {
+      return { ok: false, reason: "Weapon cannot fire in current state." };
+    }
+
+    if (!hasLineOfSight(state, actor, target)) {
+      return { ok: false, reason: "Line of sight is blocked by terrain." };
+    }
+
+    return { ok: true };
+  }
+
+  if (state.phase !== "assault") {
+    return { ok: false, reason: "DeclareCharge is only legal during assault phase." };
+  }
+
+  if (state.pendingCharge || state.pendingMelee) {
+    return { ok: false, reason: "Another assault sequence is already pending." };
+  }
+  if (state.pendingConsolidation) {
+    return { ok: false, reason: "Resolve pending consolidation first." };
+  }
+
+  if (actor.status.hasCharged) {
+    return { ok: false, reason: "Unit has already charged this turn." };
+  }
+
+  if (actor.status.fallingBack) {
+    return { ok: false, reason: "Falling back units cannot charge." };
+  }
+
+  if (actor.status.locked) {
+    return { ok: false, reason: "Locked units cannot declare new charges." };
+  }
+
+  const target = state.units[action.targetId];
+  if (!target) {
+    return { ok: false, reason: "Target unit does not exist." };
+  }
+
+  if (target.ownerId === actor.ownerId) {
+    return { ok: false, reason: "Cannot charge a friendly unit." };
+  }
+
+  if (target.modelsRemaining <= 0) {
+    return { ok: false, reason: "Target has no remaining models." };
+  }
+
+  if (target.status.fallingBack) {
+    // TODO: rule_id=M4_CHARGE_VS_FALLING_BACK source_reference=BRB v5 assumption=falling back units are invalid charge targets in unit-level simplification expected_future_behavior=allow/deny based on exact v5 restrictions and fallback edge cases.
+    return { ok: false, reason: "Cannot charge a falling back unit." };
+  }
+
+  const needed = contactDistance(actor, target);
+  if (needed > MAX_CHARGE_DISTANCE_INCHES) {
+    return { ok: false, reason: `Target is beyond ${MAX_CHARGE_DISTANCE_INCHES}" charge range.` };
+  }
+
+  return { ok: true };
+}
+
+export function enumerateLegalActions(state: GameState): Action[] {
+  const actions: Action[] = [{ type: "EndPhase" }];
+  if (state.selectedUnitId !== null) {
+    actions.push({ type: "ClearSelection" });
+  }
+  for (const unitId of Object.keys(state.units)) {
+    actions.push({ type: "SelectUnit", unitId });
+  }
+  return actions;
+}
+

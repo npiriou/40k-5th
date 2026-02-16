@@ -1,0 +1,405 @@
+import type { Point } from "@aobr/shared";
+
+export type Phase = "movement" | "shooting" | "assault";
+export type Step = "main";
+
+export interface WeaponProfile {
+  id: string;
+  range: number;
+  strength: number;
+  ap: number;
+  type: "assault" | "rapid_fire" | "heavy";
+  shots: number;
+  template?:
+    | {
+        kind: "flame";
+        radius: number;
+      }
+    | {
+        kind: "blast";
+        radius: number;
+        scatters: boolean;
+      };
+}
+
+export interface MeleeWeaponProfile {
+  id: string;
+  ap?: number;
+  strengthMultiplier?: number;
+  strengthBonus?: number;
+  strikesAtInitiative1?: boolean;
+}
+
+export interface ModelState {
+  id: string;
+  name: string;
+  role: string;
+  pos: Point;
+  baseRadius: number;
+  woundsRemaining: number;
+  ballisticSkill?: number;
+  weaponSkill?: number;
+  strength?: number;
+  toughness?: number;
+  initiative?: number;
+  attacks?: number;
+  leadership?: number;
+  armorSave?: 2 | 3 | 4 | 5 | 6;
+  rangedWeapon?: WeaponProfile;
+  meleeWeapon?: MeleeWeaponProfile;
+}
+
+export interface UnitState {
+  id: string;
+  name: string;
+  ownerId: string;
+  unitDefId: string;
+  pos: Point;
+  radius: number;
+  modelsRemaining: number;
+  models: ModelState[];
+  woundsPerModel: number;
+  ballisticSkill: number;
+  weaponSkill: number;
+  strength: number;
+  toughness: number;
+  toughnessBase?: number;
+  initiative: number;
+  attacksPerModel: number;
+  leadership: number;
+  armorSave: 2 | 3 | 4 | 5 | 6;
+  vehicleArmor?: {
+    front: number;
+    side: number;
+    rear: number;
+  };
+  weapon: WeaponProfile;
+  engagedWith: string[];
+  status: {
+    hasMoved: boolean;
+    hasRun: boolean;
+    hasShot: boolean;
+    hasCharged: boolean;
+    hasFought: boolean;
+    fallingBack: boolean;
+    pinned: boolean;
+    locked: boolean;
+  };
+}
+
+export interface GameState {
+  stateVersion: 1;
+  seed: number;
+  turnNumber: number;
+  activePlayerId: string;
+  phase: Phase;
+  step: Step;
+  selectedUnitId: string | null;
+  units: Record<string, UnitState>;
+  board: {
+    width: number;
+    height: number;
+    features: Array<{
+      kind: "cover" | "blocking" | "difficult";
+      rect: { x: number; y: number; w: number; h: number };
+      coverValue?: 4 | 5 | 6;
+    }>;
+  };
+  pendingShooting:
+    | {
+        attackerId: string;
+        targetId: string;
+        weaponId: string;
+        distance: number;
+        targetInCover: boolean;
+      }
+    | null;
+  pendingCharge:
+    | {
+        chargerId: string;
+        targetId: string;
+      }
+    | null;
+  pendingMelee:
+    | {
+        attackerId: string;
+        defenderId: string;
+      }
+    | null;
+  pendingConsolidation:
+    | {
+        unitId: string;
+        maxDistance: number;
+      }
+    | null;
+  rngState: number;
+}
+
+export type Action =
+  | {
+      type: "SelectUnit";
+      unitId: string;
+    }
+  | {
+      type: "ClearSelection";
+    }
+  | {
+      type: "MoveUnit";
+      unitId: string;
+      to: Point;
+    }
+  | {
+      type: "EndPhase";
+    }
+  | {
+      type: "DeclareShooting";
+      attackerId: string;
+      targetId: string;
+    }
+  | {
+      type: "ResolveShooting";
+      attackerId: string;
+    }
+  | {
+      type: "DeclareCharge";
+      chargerId: string;
+      targetId: string;
+    }
+  | {
+      type: "ResolveCharge";
+      chargerId: string;
+    }
+  | {
+      type: "ResolveMelee";
+      attackerId: string;
+    }
+  | {
+      type: "ConsolidateUnit";
+      unitId: string;
+      to: Point;
+    };
+
+export type Event =
+  | {
+      type: "UnitSelected";
+      unitId: string;
+    }
+  | {
+      type: "SelectionCleared";
+    }
+  | {
+      type: "ActionRejected";
+      actionType: Action["type"];
+      reason: string;
+    }
+  | {
+      type: "DistanceMeasured";
+      unitId: string;
+      from: Point;
+      to: Point;
+      distance: number;
+    }
+  | {
+      type: "UnitMoved";
+      unitId: string;
+      from: Point;
+      to: Point;
+      movedDistance: number;
+    }
+  | {
+      type: "PileInMoved";
+      unitId: string;
+      towardUnitId: string;
+      from: Point;
+      to: Point;
+      movedDistance: number;
+      maxDistance: number;
+    }
+  | {
+      type: "PhaseChanged";
+      fromPhase: Phase;
+      toPhase: Phase;
+      turnNumber: number;
+      activePlayerId: string;
+    }
+  | {
+      type: "ShootingDeclared";
+      attackerId: string;
+      targetId: string;
+      weaponId: string;
+      distance: number;
+      targetInCover: boolean;
+      projectiles: Array<{
+        origin: Point;
+        target: Point;
+      }>;
+    }
+  | {
+      type: "TemplateResolved";
+      attackerId: string;
+      targetId: string;
+      weaponId: string;
+      templateKind: "flame" | "blast";
+      origin: Point;
+      center: Point;
+      segmentEnd?: Point;
+      radius: number;
+      hits: number;
+      scatterDistance: number;
+      scatterRolls?: [number, number];
+    }
+  | {
+      type: "DiceRolled";
+      stage: "to_hit" | "to_wound" | "saves";
+      attackerId: string;
+      targetId: string;
+      rolls: number[];
+      threshold: number;
+    }
+  | {
+      type: "ToHitResolved";
+      attackerId: string;
+      targetId: string;
+      shots: number;
+      hits: number;
+      threshold: number;
+    }
+  | {
+      type: "ToWoundResolved";
+      attackerId: string;
+      targetId: string;
+      hits: number;
+      wounds: number;
+      threshold: number;
+    }
+  | {
+      type: "SavesResolved";
+      attackerId: string;
+      targetId: string;
+      saveType: "armor" | "cover";
+      threshold: number;
+      successes: number;
+      failed: number;
+    }
+  | {
+      type: "CasualtiesApplied";
+      targetId: string;
+      beforeModels: number;
+      removed: number;
+      afterModels: number;
+    }
+  | {
+      type: "MoraleTested";
+      unitId: string;
+      leadership: number;
+      rolls: [number, number];
+      total: number;
+      passed: boolean;
+      trigger: "casualties" | "combat";
+    }
+  | {
+      type: "FallbackMoved";
+      unitId: string;
+      from: Point;
+      to: Point;
+      distance: number;
+      reason: "failed_morale" | "failed_regroup";
+    }
+  | {
+      type: "RegroupTested";
+      unitId: string;
+      leadership: number;
+      rolls: [number, number];
+      total: number;
+      passed: boolean;
+    }
+  | {
+      type: "Regrouped";
+      unitId: string;
+    }
+  | {
+      type: "ModelCasualtiesAllocated";
+      targetId: string;
+      removedModelIds: string[];
+      method: "nearest_to_source";
+    }
+  | {
+      type: "CoherencyChecked";
+      unitId: string;
+      coherent: boolean;
+      components: number;
+      maxLinkDistance: number;
+    }
+  | {
+      type: "ChargeDeclared";
+      chargerId: string;
+      targetId: string;
+    }
+  | {
+      type: "ChargeResolved";
+      chargerId: string;
+      targetId: string;
+      success: boolean;
+      from: Point;
+      to: Point;
+      movedDistance: number;
+      chargeDistance: number;
+    }
+  | {
+      type: "MeleeRoundResolved";
+      attackerId: string;
+      defenderId: string;
+      attackerAttacks: number;
+      attackerHits: number;
+      attackerWounds: number;
+      attackerUnsaved: number;
+      defenderAttacks: number;
+      defenderHits: number;
+      defenderWounds: number;
+      defenderUnsaved: number;
+    }
+  | {
+      type: "CombatResolved";
+      attackerId: string;
+      defenderId: string;
+      attackerLosses: number;
+      defenderLosses: number;
+      winnerId: string | null;
+      loserId: string | null;
+      margin: number;
+    }
+  | {
+      type: "SweepingAdvanceResolved";
+      winnerId: string;
+      loserId: string;
+      winnerRoll: number;
+      loserRoll: number;
+      loserDestroyed: boolean;
+    }
+  | {
+      type: "Consolidated";
+      unitId: string;
+      from: Point;
+      to: Point;
+      distance: number;
+    }
+  | {
+      type: "ConsolidationPending";
+      unitId: string;
+      maxDistance: number;
+    };
+
+export interface RulesRng {
+  nextU32(): number;
+  getState(): number;
+}
+
+export interface ActionResult {
+  nextState: GameState;
+  events: Event[];
+}
+
+export interface ActionLegalResult {
+  ok: boolean;
+  reason?: string;
+}

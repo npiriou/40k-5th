@@ -1,0 +1,60 @@
+# docs/TESTING.md
+
+## Goals
+- Catch rule regressions early.
+- Guarantee determinism.
+- Provide confidence to expand complexity.
+
+---
+
+## Test layers
+### 1) Unit tests (vitest) - rules-core
+- Action legality
+- Phase machine transitions
+- Shooting probability sanity checks
+- Template/blast resolution sanity checks (including deterministic scatter)
+- Morale outcomes on known dice
+- Determinism replay tests
+
+### 2) Property-ish tests (optional)
+- Run N random action sequences with fixed seed and assert:
+  - `hashState` stable on replay
+  - no NaNs / invalid states
+  - units never get negative modelsRemaining
+
+### 3) E2E tests (playwright) - web app
+- Load game page
+- Select unit
+- Move unit and confirm position changes
+- Execute a simple shooting and see events appear
+
+---
+
+## Determinism test pattern
+- Create initial state with seed S.
+- Apply action list A1..An, recording events.
+- Recreate initial state with same seed S.
+- Apply same action list.
+- Assert:
+  - `hashState(stateN)` matches
+  - stable serialization of events matches
+
+---
+
+## Statistical sanity tests (shooting)
+For a single weapon profile vs a target profile:
+- simulate e.g., 50k volleys with fixed seed stream
+- compute average unsaved wounds
+- compare to expected range (tolerance window), not exact
+
+This helps catch threshold mistakes.
+
+---
+
+## State integrity assertions
+Add internal invariants (dev-only):
+- unit positions finite
+- `modelsRemaining >= 0`
+- phase/step valid
+- activePlayer valid
+Run invariants at end of `applyAction` in development builds.

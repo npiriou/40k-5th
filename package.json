@@ -1,0 +1,9 @@
+{
+  "name": "40kv5",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "test": "pnpm --filter @aobr/rules-core test"
+  }
+}

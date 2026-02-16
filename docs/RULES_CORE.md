@@ -1,0 +1,154 @@
+# docs/RULES_CORE.md
+
+## Goals
+- Faithful simulation for AoBR scope.
+- Deterministic and testable.
+- Extensible via hooks/modifiers without hardcoding unit names.
+
+---
+
+## Core API (public)
+- `createInitialState(scenario, catalog, seed): GameState`
+- `enumerateLegalActions(state): Action[]` (optional early; can start with `isActionLegal`)
+- `isActionLegal(state, action): { ok: boolean; reason?: string }`
+- `applyAction(state, action, rng): { nextState: GameState; events: Event[] }`
+- `hashState(state): string`
+
+---
+
+## State model (minimum)
+### GameState
+- `turnNumber: number`
+- `activePlayerId: PlayerId`
+- `phase: Phase`
+- `step: Step`
+- `units: Record<UnitId, UnitState>`
+- `board: BoardState`
+- `rngState: RngState` (or external RNG only; but must be reproducible)
+
+### UnitState (unit-level v0)
+- `id, ownerId, unitDefId`
+- `name`
+- `pos: { x, y }` in inches (world units)
+- `radius: number` (for collision/selection)
+- `woundsRemaining?: number` (for multi-wound units)
+- `modelsRemaining: number` (unit-level casualty approximation)
+- `models: ModelState[]` (M5.1: per-model positions + per-model remaining wounds for coherency and casualty allocation)
+- `status: { hasMoved, hasRun, hasShot, hasCharged, fallingBack, pinned, locked }`
+- `engagedWith?: UnitId[]` (later for combats)
+
+### BoardState
+- `features: TerrainFeature[]`
+- Terrain is axis-aligned rectangles in v0:
+  - `kind: "cover" | "blocking" | "difficult"`
+  - `rect: { x, y, w, h }`
+  - `coverValue?: 4 | 5 | 6`
+
+---
+
+## Actions (v0 set)
+- `SelectUnit { unitId }` (UI convenience; may not affect core)
+- `MoveUnit { unitId, to }`
+- `RunUnit { unitId }`
+- `DeclareShooting { attackerId, targetId, weaponGroupId? }`
+- `ResolveShooting { attackerId }`
+- `DeclareCharge { chargerId, targetId }`
+- `ResolveCharge { chargerId }`
+- `ResolveMelee { combatId }` (later; can be simplified initially)
+- `EndStep {}` / `EndPhase {}`
+
+Prefer fewer actions early; keep a clean “phase machine”.
+
+---
+
+## Events (examples)
+- `PhaseChanged`
+- `UnitMoved`
+- `DistanceMeasured`
+- `DiceRolled`
+- `ShootingDeclared`
+- `TemplateResolved` (flame/blast placement, scatter, template hits)
+- `ToHitResolved`
+- `ToWoundResolved`
+- `SavesResolved`
+- `CasualtiesApplied`
+- `MoraleTested`
+- `FallbackMoved`
+- `ChargeDeclared`, `ChargeResolved`
+- `MeleeRoundResolved`
+- `ModelCasualtiesAllocated`
+- `CoherencyChecked`
+
+Events must contain enough data to render an audit trail:
+- inputs (thresholds, modifiers)
+- dice results
+- outcomes
+
+---
+
+## Shooting resolution pipeline (recommended structure)
+1. Build `ShootingContext` (attacker, target, weapon profile(s), distance, LoS, cover).
+2. Apply modifiers:
+   - target validity, range changes, hit threshold, wound threshold, save type/threshold, reroll policies.
+3. Resolve weapon templates (if present):
+   - `flame`: template footprint auto-hits
+   - `blast`: deterministic scatter + blast radius hits
+4. Roll dice via injected RNG; record `DiceRolled`.
+5. Produce outcomes events.
+6. Apply casualties at unit-level:
+   - reduce `modelsRemaining`, clamp at 0
+7. Trigger morale checks if configured (simplify early; refine later).
+
+---
+
+## Hook/modifier framework (minimal, extensible)
+### Modifier concept
+A modifier is a pure function:
+- `modify(ctx) -> ctx` OR returns a patch to thresholds/policies.
+
+Keep it structured:
+- `HitPolicy { threshold: number; reroll: "none" | "misses" | "ones" }`
+- `WoundPolicy { threshold: number; reroll: ... }`
+- `SavePolicy { type: "armor" | "cover" | "invuln"; threshold: number; reroll: ... }`
+
+### Hook points (keep stable)
+- `beforeMove`, `modifyMaxMoveDistance`, `afterMove`
+- `beforeToHit`, `modifyToHit`, `afterToHit`
+- `beforeToWound`, `modifyToWound`, `afterToWound`
+- `beforeSaves`, `modifySave`, `afterSaves`
+- `beforeMoraleTest`, `modifyLeadership`, `afterMoraleTest`
+- `beforeCharge`, `modifyChargeDistance`, `afterCharge`
+- `modifyAttacks`, `modifyInitiative`
+
+Implement only what’s needed for AoBR initially.
+
+---
+
+## Deterministic RNG
+Use a small, well-known PRNG with stable output across platforms:
+- e.g., `xorshift32` or `mulberry32` (documented, unit-tested)
+
+Expose:
+- `nextU32()`, `rollD6(n)`, `roll2D6()`, etc.
+Always record dice in events.
+
+---
+
+## State hashing
+Define canonical ordering:
+- sort unit ids
+- stable serialize numbers (fixed decimals if needed)
+Then hash (e.g., SHA-256) for tests.
+
+---
+
+## “Unit-level first” and migration plan
+Start without per-model positions.
+Later, migrate to:
+- `ModelState` per miniature
+- coherency graph
+- casualty allocation fidelity
+
+Keep your state versioned:
+- `stateVersion: 1`
+so migrations are possible.
