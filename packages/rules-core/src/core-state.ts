@@ -10,6 +10,7 @@ function baseStatus() {
     hasMoved: false,
     hasRun: false,
     hasShot: false,
+    firedRapidFire: false,
     hasCharged: false,
     hasFought: false,
     fallingBack: false,
@@ -48,6 +49,7 @@ function makeUnit(
       range: number;
       strength: number;
       ap: number;
+      isPistol?: boolean;
       type: "assault" | "rapid_fire" | "heavy";
       shots: number;
       template?:
@@ -82,6 +84,7 @@ function makeUnit(
     leadership: stats.leadership,
     armorSave: stats.armorSave,
     weapon: stats.weapon,
+    shootingMode: "default",
     engagedWith: [],
     status: baseStatus()
   };
@@ -97,7 +100,7 @@ function makeUnit(
 function makeTacticalSquadModels(unitId: string, pos: { x: number; y: number }): ModelState[] {
   const models = createUnitModels(unitId, pos, 10, 1, "Space Marine", BASE_RADIUS_SMALL);
   const boltgun = { id: "w_boltgun", range: 24, strength: 4, ap: 5, type: "rapid_fire" as const, shots: 1 };
-  const boltPistol = { id: "w_bolt_pistol", range: 12, strength: 4, ap: 5, type: "assault" as const, shots: 1 };
+  const boltPistol = { id: "w_bolt_pistol", range: 12, strength: 4, ap: 5, isPistol: true, type: "assault" as const, shots: 1 };
   const flamer = {
     id: "w_flamer",
     range: 8,
@@ -130,7 +133,8 @@ function makeTacticalSquadModels(unitId: string, pos: { x: number; y: number }):
         role: "sergeant",
         attacks: 2,
         leadership: 9,
-        rangedWeapon: boltPistol
+        rangedWeapon: boltPistol,
+        meleeWeapon: { id: "mw_chainsword" }
       };
     }
     if (index === 8) {
@@ -194,6 +198,7 @@ export function createInitialState(seed: number): GameState {
     turnNumber: 1,
     activePlayerId: "player-1",
     phase: "movement",
+    assaultSubphase: null,
     step: "main",
     selectedUnitId: null,
     units: {
@@ -260,7 +265,7 @@ export function createInitialState(seed: number): GameState {
         attacksPerModel: 2,
         leadership: 7,
         armorSave: 6,
-        weapon: { id: "w_slugga", range: 12, strength: 4, ap: 6, type: "assault", shots: 1 }
+        weapon: { id: "w_slugga", range: 12, strength: 4, ap: 6, isPistol: true, type: "assault", shots: 1 }
       }),
       "unit-4": makeUnit("unit-4", "Warboss", "player-2", "ork_warboss_aobr", { x: 12, y: 12 }, {
         radius: 1,
@@ -290,7 +295,7 @@ export function createInitialState(seed: number): GameState {
         attacksPerModel: 3,
         leadership: 7,
         armorSave: 6,
-        weapon: { id: "w_slugga", range: 12, strength: 4, ap: 6, type: "assault", shots: 1 }
+        weapon: { id: "w_slugga", range: 12, strength: 4, ap: 6, isPistol: true, type: "assault", shots: 1 }
       }),
       "unit-8": makeUnit("unit-8", "Deffkoptas", "player-2", "ork_deffkoptas_aobr", { x: 18, y: 5 }, {
         radius: 1,
@@ -349,6 +354,9 @@ export function createInitialState(seed: number): GameState {
 
   const boyzMob = initialState.units["unit-3"];
   if (boyzMob) {
+    for (const model of boyzMob.models) {
+      model.meleeWeapon = { id: "mw_choppa" };
+    }
     const bigShoota = {
       id: "w_big_shoota",
       range: 36,
@@ -381,6 +389,13 @@ export function createInitialState(seed: number): GameState {
   const warboss = initialState.units["unit-4"];
   if (warboss?.models[0]) {
     warboss.models[0].meleeWeapon = { id: "mw_power_klaw", ap: 2, strengthMultiplier: 2, strikesAtInitiative1: true };
+  }
+
+  const nobz = initialState.units["unit-7"];
+  if (nobz) {
+    for (const model of nobz.models) {
+      model.meleeWeapon = { id: "mw_choppa" };
+    }
   }
 
   return initialState;

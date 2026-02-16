@@ -119,11 +119,13 @@ export function nextActivePlayerId(current: string): string {
 export function resetUnitForTurn(unit: UnitState): UnitState {
   return {
     ...unit,
+    shootingMode: "default",
     status: {
       ...unit.status,
       hasMoved: false,
       hasRun: false,
       hasShot: false,
+      firedRapidFire: false,
       hasCharged: false,
       hasFought: false
     }
@@ -353,9 +355,7 @@ export function chargeDestination(
 
 export function meleeAttackCount(unit: UnitState): number {
   const models = activeModels(unit);
-  const baseAttacks = models.reduce((total, model) => total + (model.attacks ?? unit.attacksPerModel), 0);
-  // TODO: rule_id=M4_MELEE_ATTACK_PROFILE source_reference=BRB v5 assumption=unit-level melee uses 1 base attack per model with +1 on charge expected_future_behavior=derive attacks from per-model profiles and weapon loadout.
-  return baseAttacks + (unit.status.hasCharged ? models.length : 0);
+  return models.reduce((total, model) => total + meleeAttackCountForModel(unit, model, unit.status.hasCharged), 0);
 }
 
 export function meleeStrength(unit: UnitState): number {
@@ -401,8 +401,34 @@ export function meleeApForModel(model: ModelState): number | null {
   return model.meleeWeapon.ap;
 }
 
+export function meleeAttackCountForModel(unit: UnitState, model: ModelState, hasChargeBonus: boolean): number {
+  const baseAttacks = model.attacks ?? unit.attacksPerModel;
+  const weapon = modelRangedWeapon(unit, model);
+  const meleeWeaponCount = (model.meleeWeapon ? 1 : 0) + (weapon.isPistol ? 1 : 0);
+  const dualWeaponBonus = meleeWeaponCount >= 2 ? 1 : 0;
+  return baseAttacks + dualWeaponBonus + (hasChargeBonus ? 1 : 0);
+}
+
 export function modelRangedWeapon(unit: UnitState, model: ModelState): UnitState["weapon"] {
-  return model.rangedWeapon ?? unit.weapon;
+  const baseWeapon = model.rangedWeapon ?? unit.weapon;
+  if (unit.shootingMode !== "sidearm") {
+    return baseWeapon;
+  }
+  if (unit.unitDefId !== "sm_tactical_squad_aobr") {
+    return baseWeapon;
+  }
+  if (baseWeapon.id !== "w_boltgun" || baseWeapon.type !== "rapid_fire") {
+    return baseWeapon;
+  }
+  return {
+    id: "w_bolt_pistol",
+    range: 12,
+    strength: 4,
+    ap: 5,
+    isPistol: true,
+    type: "assault",
+    shots: 1
+  };
 }
 
 function pointToSegmentDistance(point: { x: number; y: number }, from: { x: number; y: number }, to: { x: number; y: number }): number {
@@ -627,8 +653,10 @@ export function targetCoverSave(state: GameState, target: UnitState): 4 | 5 | 6 
 
 export function shotCountForAttack(attacker: UnitState, distanceInches: number): number {
   if (attacker.weapon.type === "rapid_fire") {
-    // TODO: rule_id=M2_RAPID_FIRE_MOVEMENT_NUANCE source_reference=BRB v5 assumption=rapid fire doubles at <=12 regardless of movement in early shooting prototype expected_future_behavior=apply exact rapid fire movement restrictions.
-    return distanceInches <= 12 ? 2 : 1;
+    if (distanceInches <= 12) {
+      return 2;
+    }
+    return attacker.status.hasMoved ? 0 : 1;
   }
 
   if (attacker.weapon.type === "assault") {
@@ -648,7 +676,10 @@ export function shotCountForWeapon(
   distanceInches: number
 ): number {
   if (weapon.type === "rapid_fire") {
-    return distanceInches <= 12 ? 2 : 1;
+    if (distanceInches <= 12) {
+      return 2;
+    }
+    return hasMoved ? 0 : 1;
   }
   if (weapon.type === "assault") {
     return weapon.shots;

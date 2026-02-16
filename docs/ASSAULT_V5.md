@@ -12,16 +12,49 @@ In v5, the Assault phase is a **sequence** with several distinct sub-steps:
 
 1) **Declare charges**
 2) **Move chargers** (assault move)
-3) **Defenders React** (defender “pulls in” unengaged models)
-4) **Resolve combats** (initiative order, casualties)
-5) **Combat resolution** (who won by how much)
-6) **Morale check** for losers (modified by combat result)
-7) **If loser fails**: fall back and potential **Sweeping Advance**
-8) **Aftermath movement**:
+   - Charges are **declared/moved one charging unit at a time** (active player chooses the order).
+   - **No attacks are resolved during charge movement.** Charging only establishes contact/locking.
+3) **Form combats (lock graph)**
+   - After all assault moves, determine each **combatId** as the connected set of units that are mutually **locked** (including multiple chargers and/or multi-assaults).
+4) **Defenders React** (defender “pulls in” unengaged models)
+   - Applied **after all charges are moved**, and **once per combatId** (not after each individual charging unit).
+5) **Resolve combats** (initiative order, casualties)
+   - Resolve each combatId as a single melee resolution.
+   - A unit/model attacks **at most once** per Assault phase; a defender does **not** “fight back again” because additional enemy units also charged.
+6) **Combat resolution** (who won by how much)
+7) **Morale check** for losers (modified by combat result)
+8) **If loser fails**: fall back and potential **Sweeping Advance**
+9) **Aftermath movement**:
    - **Consolidation** for winners if enemy is gone / falling back
    - **Pile In** if units remain locked
 
 The “Defenders React” step and the post-combat decision tree (morale modifier, sweeping, consolidation, pile-in) are clearly summarized in a v5 combat flow chart. :contentReference[oaicite:0]{index=0}
+
+---
+## Multiple chargers and multiple combats (ordering and timing)
+This section nails down the timing semantics needed for simulation.
+
+### Key rule timing (engine requirements)
+- **Charge movement is sequential per unit**: in step (2) above, the active player selects a charging unit, declares its charge target, and completes its assault move and contact positioning before selecting the next charging unit.
+- **Melee is not interleaved with charge movement**: do **not** resolve any attacks/casualties until **after** all intended charging units have completed their assault moves and combats have been formed.
+- **Defenders React happens once per combat**: execute the defender “react” move after all charges are moved and after `combatId` sets are known. Do **not** run a defender react between two separate charge moves into the same combat.
+- **A unit fights at most once per Assault phase**: if a Tactical Squad is charged by both Boyz and Nobz, the Tactical Squad’s models attack once in the single resulting multiple combat; there is no second “fight back” when the second Ork unit completes its charge move.
+
+### Example: Boyz + Nobz charge one Tactical Squad
+Assault phase (single table-top phase; shown as engine steps):
+1. `DeclareCharge(Boyz -> Tactical)`
+2. `ResolveChargeMove(Boyz)` (establish contact/lock if successful)
+3. `DeclareCharge(Nobz -> Tactical)`
+4. `ResolveChargeMove(Nobz)` (establish contact/lock if successful)
+5. `FormCombats()` => one `combatId` containing `{Boyz, Nobz, Tactical}`
+6. `DefendersReact(combatId)` for that one combat
+7. `ResolveMeleeRound(combatId)` (initiative steps; each model attacks once)
+8. `CombatResolution / Morale / Sweeping / Aftermath` for that combat
+
+### Engine implications
+- The order you move chargers (Boyz first vs Nobz first) affects **geometry** (who reaches base contact / how many become engaged) but must not affect **timing** (no early casualties before other charges complete).
+- Store charge declarations/moves as events; delay any casualty application until melee resolution.
+- Represent multiple combats as connected components of the “locked with” relation after all charges are moved.
 
 ---
 
@@ -59,6 +92,8 @@ Keep this as a hook so it can be refined when you implement per-model movement a
 
 ## “Defenders React” step (important for engagement geometry)
 After chargers move, v5 includes an explicit **Defenders React** step: defenders move models not yet in base contact **up to 6"** to try to reach base contact with an enemy. :contentReference[oaicite:6]{index=6}
+
+In multiple combats, run this step **after all charge moves** and apply it **once per combatId** (not between separate charging units entering the same combat).
 
 **Why this matters in a simulator:**
 - It changes which models are “engaged” and thus eligible to attack.
@@ -109,11 +144,18 @@ If enemy units did not fall back and remain locked, the flow summary shows a **P
 Represent assault as a strict sub-state machine to avoid illegal transitions.
 
 ### Steps
-- `Assault.SelectCharge`
+**Charge sub-loop (no attacks here):**
+- `Assault.SelectNextCharge()` (active player chooses charging unit order)
 - `Assault.DeclareCharge(chargerId, targetId)`
-- `Assault.ResolveChargeMove(chargerId)`
-- `Assault.DefendersReact(combatId)` :contentReference[oaicite:13]{index=13}
-- `Assault.ResolveMeleeRound(combatId)`
+- `Assault.ResolveChargeMove(chargerId)` (movement + contact/lock updates only)
+- Repeat the above until `Assault.NoMoreCharges`
+
+**Combat setup and reaction:**
+- `Assault.FormCombats()` (build `combatId` connected components from the lock graph)
+- `Assault.DefendersReact(combatId)` (run once for each `combatId`) :contentReference[oaicite:13]{index=13}
+
+**Melee resolution and outcomes (per combatId):**
+- `Assault.ResolveMeleeRound(combatId)` (initiative order; each model attacks once)
 - `Assault.CombatResolution(combatId)` :contentReference[oaicite:14]{index=14}
 - `Assault.MoraleAfterCombat(loserId)` :contentReference[oaicite:15]{index=15}
 - `Assault.SweepingAdvanceIfAny(combatId)` :contentReference[oaicite:16]{index=16}

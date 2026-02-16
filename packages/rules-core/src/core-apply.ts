@@ -17,6 +17,7 @@ import {
   fallbackDestination,
   flameTemplateResolution,
   meleeApForModel,
+  meleeAttackCountForModel,
   meleeHitThreshold,
   meleeInitiativeForModel,
   meleeStrengthForModel,
@@ -149,7 +150,9 @@ function applyPileInTowardUnit(state: GameState, events: Event[], unitId: string
   }
 
   const beforeById = new Map<string, { x: number; y: number }>(unit.models.map((model) => [model.id, { ...model.pos }]));
-  const pileIn = resolveChargePerModel(state, unit, enemy, MAX_PILE_IN_DISTANCE_INCHES);
+  const pileIn = resolveChargePerModel(state, unit, enemy, MAX_PILE_IN_DISTANCE_INCHES, {
+    moveOnlyModelsUnableToFight: true
+  });
   const movedUnit = pileIn.moved;
   const changed = movedUnit.models.some((model) => {
     const before = beforeById.get(model.id);
@@ -243,6 +246,27 @@ function modelEdgeDistanceBetween(a: ModelState, b: ModelState): number {
 
 function isBaseToBaseContact(a: ModelState, b: ModelState): boolean {
   return modelEdgeDistanceBetween(a, b) <= 0.01;
+}
+
+function isModelAbleToFight(
+  unitModels: ModelState[],
+  targetUnit: UnitState,
+  modelId: string,
+  meleeReachInches = 2
+): boolean {
+  const model = unitModels.find((candidate) => candidate.id === modelId);
+  if (!model) {
+    return false;
+  }
+  const directlyInReach = modelEdgeDistanceToUnit(model, targetUnit) <= meleeReachInches + 1e-6;
+  if (directlyInReach) {
+    return true;
+  }
+
+  const friendlyInReach = unitModels.filter((candidate) => modelEdgeDistanceToUnit(candidate, targetUnit) <= meleeReachInches + 1e-6);
+  return friendlyInReach.some(
+    (candidate) => candidate.id !== model.id && modelEdgeDistanceBetween(model, candidate) <= meleeReachInches + 1e-6
+  );
 }
 
 function contactRingCandidates(
@@ -419,7 +443,13 @@ function pickClosestApproachDestination(
   return best;
 }
 
-function resolveChargePerModel(state: GameState, charger: UnitState, target: UnitState, maxDistance: number): { moved: UnitState; success: boolean } {
+function resolveChargePerModel(
+  state: GameState,
+  charger: UnitState,
+  target: UnitState,
+  maxDistance: number,
+  options?: { moveOnlyModelsUnableToFight?: boolean }
+): { moved: UnitState; success: boolean } {
   // TODO: rule_id=M4_CHARGE_PATHING_CONTACT_PLACEMENT source_reference=BRB v5 assumption=base-contact destinations are searched with deterministic angular sampling around target/friendly anchors expected_future_behavior=replace sampling with exact geometric placement that guarantees legal nearest placement in all crowded engagements.
   const workingModels = charger.models
     .map((model) => ({
@@ -436,6 +466,14 @@ function resolveChargePerModel(state: GameState, charger: UnitState, target: Uni
     .sort((a, b) => a.edgeDistance - b.edgeDistance || a.id.localeCompare(b.id))
     .map((entry) => entry.id);
 
+  const modelsAbleToFightAtStart = options?.moveOnlyModelsUnableToFight
+    ? new Set(
+        workingModels
+          .filter((model) => isModelAbleToFight(workingModels, target, model.id))
+          .map((model) => model.id)
+      )
+    : null;
+
   for (const modelId of chargeOrder) {
     const modelIndex = workingModels.findIndex((candidate) => candidate.id === modelId);
     if (modelIndex < 0) {
@@ -446,6 +484,9 @@ function resolveChargePerModel(state: GameState, charger: UnitState, target: Uni
       continue;
     }
     if (modelEdgeDistanceToUnit(movingModel, target) <= 0.01) {
+      continue;
+    }
+    if (modelsAbleToFightAtStart?.has(movingModel.id)) {
       continue;
     }
 
@@ -631,6 +672,169 @@ function resolveCasualtyMoraleAtEndOfPhase(state: GameState, events: Event[], rn
   }
 }
 
+function currentAssaultSubphase(state: GameState): "charge" | "defender_reaction" | "fight" {
+  if (state.phase !== "assault") {
+    return "charge";
+  }
+  // Legacy compatibility: older fixtures that set phase="assault" without a subphase
+  // are treated as fight-time states.
+  return state.assaultSubphase ?? "fight";
+}
+
+function hasAnyLegalChargeDeclaration(state: GameState): boolean {
+  const friendlyUnits = Object.values(state.units)
+    .filter((unit) => unit.ownerId === state.activePlayerId && unit.modelsRemaining > 0)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const enemyUnits = Object.values(state.units)
+    .filter((unit) => unit.ownerId !== state.activePlayerId && unit.modelsRemaining > 0)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  for (const charger of friendlyUnits) {
+    for (const target of enemyUnits) {
+      if (isActionLegal(state, { type: "DeclareCharge", chargerId: charger.id, targetId: target.id }).ok) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasUnresolvedActivePlayerFight(state: GameState): boolean {
+  for (const unit of Object.values(state.units)) {
+    if (unit.ownerId !== state.activePlayerId || unit.modelsRemaining <= 0 || unit.status.hasFought || !unit.status.locked) {
+      continue;
+    }
+    const hasEngagedEnemy = unit.engagedWith.some((enemyId) => {
+      const enemy = state.units[enemyId];
+      return Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== unit.ownerId);
+    });
+    if (hasEngagedEnemy) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function firstChargedEnemyForReaction(state: GameState, defender: UnitState): UnitState | null {
+  const candidates = defender.engagedWith
+    .map((enemyId) => state.units[enemyId])
+    .filter(
+      (enemy): enemy is UnitState =>
+        Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== defender.ownerId && enemy.status.hasCharged)
+    )
+    .sort((a, b) => {
+      const da = minModelEdgeDistance(defender, a);
+      const db = minModelEdgeDistance(defender, b);
+      if (Math.abs(da - db) > 1e-6) {
+        return da - db;
+      }
+      return a.id.localeCompare(b.id);
+    });
+  return candidates[0] ?? null;
+}
+
+function resolveDefenderReactionSubphase(state: GameState, events: Event[]): void {
+  const defenders = Object.values(state.units)
+    .filter((unit) => unit.modelsRemaining > 0 && unit.ownerId !== state.activePlayerId && unit.status.locked)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  for (const defender of defenders) {
+    const liveDefender = state.units[defender.id];
+    if (!liveDefender || liveDefender.modelsRemaining <= 0) {
+      continue;
+    }
+    const toward = firstChargedEnemyForReaction(state, liveDefender);
+    if (!toward) {
+      continue;
+    }
+    const from = { ...liveDefender.pos };
+    const reactionMove = resolveChargePerModel(state, liveDefender, toward, MAX_DEFENDER_REACTION_DISTANCE_INCHES, {
+      moveOnlyModelsUnableToFight: true
+    });
+    const reactedDefender = reactionMove.moved;
+    state.units[liveDefender.id] = reactedDefender;
+    const movedDistance = distance(from, reactedDefender.pos);
+    if (movedDistance > 1e-6) {
+      events.push({
+        type: "DistanceMeasured",
+        unitId: liveDefender.id,
+        from,
+        to: { ...reactedDefender.pos },
+        distance: movedDistance
+      });
+      events.push({
+        type: "UnitMoved",
+        unitId: liveDefender.id,
+        from,
+        to: { ...reactedDefender.pos },
+        movedDistance
+      });
+    }
+    pushCoherencyEvent(events, state.units[liveDefender.id]);
+  }
+}
+
+function runMovementPhaseStart(state: GameState, events: Event[], rng: RulesRng): void {
+  state.turnNumber += 1;
+  state.activePlayerId = nextActivePlayerId(state.activePlayerId);
+  state.units = Object.fromEntries(Object.entries(state.units).map(([unitId, unit]) => [unitId, resetUnitForTurn(unit)]));
+
+  for (const unit of Object.values(state.units)) {
+    if (unit.ownerId !== state.activePlayerId || !unit.status.fallingBack || unit.modelsRemaining <= 0) {
+      continue;
+    }
+
+    const regroup = roll2D6(rng);
+    const regroupLeadership = unitLeadershipValue(unit);
+    const regroupPassed = regroup.total <= regroupLeadership;
+    events.push({
+      type: "RegroupTested",
+      unitId: unit.id,
+      leadership: regroupLeadership,
+      rolls: regroup.rolls,
+      total: regroup.total,
+      passed: regroupPassed
+    });
+
+    if (regroupPassed) {
+      state.units[unit.id] = {
+        ...unit,
+        status: {
+          ...unit.status,
+          fallingBack: false
+        }
+      };
+      events.push({ type: "Regrouped", unitId: unit.id });
+      continue;
+    }
+
+    const fallbackRoll = roll2D6(rng);
+    const fallbackDistance = fallbackRoll.total;
+    const to = fallbackDestination(state, unit, fallbackDistance);
+    const movedFallback = withUnitPosition(unit, to);
+    state.units[unit.id] = {
+      ...movedFallback,
+      status: {
+        ...movedFallback.status,
+        fallingBack: true
+      }
+    };
+    events.push({
+      type: "FallbackMoved",
+      unitId: unit.id,
+      from: { ...unit.pos },
+      to,
+      distance: distance(unit.pos, to),
+      reason: "failed_regroup"
+    });
+    const fallbackUnit = state.units[unit.id];
+    if (fallbackUnit && shouldDestroyFleeingUnitOffTable(state, fallbackUnit)) {
+      destroyUnit(state, events, fallbackUnit.id);
+    }
+    pushCoherencyEvent(events, state.units[unit.id]);
+  }
+}
+
 export function applyAction(state: GameState, action: Action, rng: RulesRng): ActionResult {
   const legal = isActionLegal(state, action);
   if (!legal.ok) {
@@ -657,8 +861,106 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     return { nextState, events };
   }
 
+  if (action.type === "SetUnitShootingMode") {
+    const unit = nextState.units[action.unitId];
+    if (!unit) {
+      return {
+        nextState: { ...state, rngState: rng.getState() },
+        events: [{ type: "ActionRejected", actionType: action.type, reason: "Unit not found at apply time." }]
+      };
+    }
+    nextState.units[action.unitId] = {
+      ...unit,
+      shootingMode: action.mode
+    };
+    nextState.rngState = rng.getState();
+    events.push({ type: "UnitShootingModeSet", unitId: action.unitId, mode: action.mode });
+    return { nextState, events };
+  }
+
   if (action.type === "EndPhase") {
     const fromPhase = nextState.phase;
+    const pushPhaseChanged = (from: GameState["phase"], to: GameState["phase"]): void => {
+      events.push({
+        type: "PhaseChanged",
+        fromPhase: from,
+        toPhase: to,
+        turnNumber: nextState.turnNumber,
+        activePlayerId: nextState.activePlayerId
+      });
+    };
+    if (fromPhase === "assault") {
+      const subphase = currentAssaultSubphase(nextState);
+      if (subphase === "charge") {
+        nextState.pendingCharge = null;
+        nextState.pendingMelee = null;
+        nextState.assaultSubphase = "defender_reaction";
+        events.push({
+          type: "AssaultSubphaseChanged",
+          fromSubphase: "charge",
+          toSubphase: "defender_reaction"
+        });
+
+        resolveDefenderReactionSubphase(nextState, events);
+        normalizeEngagementState(nextState);
+
+        nextState.assaultSubphase = "fight";
+        events.push({
+          type: "AssaultSubphaseChanged",
+          fromSubphase: "defender_reaction",
+          toSubphase: "fight"
+        });
+        if (hasUnresolvedActivePlayerFight(nextState)) {
+          nextState.rngState = rng.getState();
+          return { nextState, events };
+        }
+        nextState.phase = "movement";
+        nextState.assaultSubphase = null;
+        nextState.selectedUnitId = null;
+        nextState.pendingShooting = null;
+        nextState.pendingAdvance = null;
+        nextState.pendingCharge = null;
+        nextState.pendingMelee = null;
+        nextState.pendingConsolidation = null;
+        runMovementPhaseStart(nextState, events, rng);
+        nextState.phaseStartModelsRemaining = Object.fromEntries(
+          Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+        );
+        normalizeEngagementState(nextState);
+        nextState.rngState = rng.getState();
+        pushPhaseChanged("assault", "movement");
+        return { nextState, events };
+      }
+      if (subphase === "defender_reaction") {
+        nextState.assaultSubphase = "fight";
+        events.push({
+          type: "AssaultSubphaseChanged",
+          fromSubphase: "defender_reaction",
+          toSubphase: "fight"
+        });
+        if (!hasUnresolvedActivePlayerFight(nextState)) {
+          nextState.phase = "movement";
+          nextState.assaultSubphase = null;
+          nextState.selectedUnitId = null;
+          nextState.pendingShooting = null;
+          nextState.pendingAdvance = null;
+          nextState.pendingCharge = null;
+          nextState.pendingMelee = null;
+          nextState.pendingConsolidation = null;
+          runMovementPhaseStart(nextState, events, rng);
+          nextState.phaseStartModelsRemaining = Object.fromEntries(
+            Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+          );
+          normalizeEngagementState(nextState);
+          nextState.rngState = rng.getState();
+          pushPhaseChanged("assault", "movement");
+          return { nextState, events };
+        }
+        nextState.rngState = rng.getState();
+        return { nextState, events };
+      }
+    }
+
     if (fromPhase !== "assault") {
       // BRB v5: 25% casualty morale checks are evaluated at end of phase (excluding close combat losses).
       resolveCasualtyMoraleAtEndOfPhase(nextState, events, rng);
@@ -668,86 +970,51 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     const toPhase = PHASE_ORDER[nextIdx] ?? "movement";
 
     nextState.phase = toPhase;
+    nextState.assaultSubphase = toPhase === "assault" ? "charge" : null;
     nextState.selectedUnitId = null;
     nextState.pendingShooting = null;
     nextState.pendingAdvance = null;
     nextState.pendingCharge = null;
     nextState.pendingMelee = null;
     nextState.pendingConsolidation = null;
-    if (toPhase === "movement") {
-      nextState.turnNumber += 1;
-      nextState.activePlayerId = nextActivePlayerId(nextState.activePlayerId);
-      nextState.units = Object.fromEntries(
-        Object.entries(nextState.units).map(([unitId, unit]) => [unitId, resetUnitForTurn(unit)])
-      );
-
-      for (const unit of Object.values(nextState.units)) {
-        if (unit.ownerId !== nextState.activePlayerId || !unit.status.fallingBack || unit.modelsRemaining <= 0) {
-          continue;
-        }
-
-        const regroup = roll2D6(rng);
-        const regroupLeadership = unitLeadershipValue(unit);
-        const regroupPassed = regroup.total <= regroupLeadership;
-        events.push({
-          type: "RegroupTested",
-          unitId: unit.id,
-          leadership: regroupLeadership,
-          rolls: regroup.rolls,
-          total: regroup.total,
-          passed: regroupPassed
-        });
-
-        if (regroupPassed) {
-          nextState.units[unit.id] = {
-            ...unit,
-            status: {
-              ...unit.status,
-              fallingBack: false
-            }
-          };
-          events.push({ type: "Regrouped", unitId: unit.id });
-          continue;
-        }
-
-        const fallbackRoll = roll2D6(rng);
-        const fallbackDistance = fallbackRoll.total;
-        const to = fallbackDestination(nextState, unit, fallbackDistance);
-        const movedFallback = withUnitPosition(unit, to);
-        nextState.units[unit.id] = {
-          ...movedFallback,
-          status: {
-            ...movedFallback.status,
-            fallingBack: true
-          }
-        };
-        events.push({
-          type: "FallbackMoved",
-          unitId: unit.id,
-          from: { ...unit.pos },
-          to,
-          distance: distance(unit.pos, to),
-          reason: "failed_regroup"
-        });
-        const fallbackUnit = nextState.units[unit.id];
-        if (fallbackUnit && shouldDestroyFleeingUnitOffTable(nextState, fallbackUnit)) {
-          destroyUnit(nextState, events, fallbackUnit.id);
-        }
-        pushCoherencyEvent(events, nextState.units[unit.id]);
+    if (toPhase === "assault" && !hasAnyLegalChargeDeclaration(nextState)) {
+      nextState.assaultSubphase = "defender_reaction";
+      events.push({
+        type: "AssaultSubphaseChanged",
+        fromSubphase: "charge",
+        toSubphase: "defender_reaction"
+      });
+      resolveDefenderReactionSubphase(nextState, events);
+      normalizeEngagementState(nextState);
+      nextState.assaultSubphase = "fight";
+      events.push({
+        type: "AssaultSubphaseChanged",
+        fromSubphase: "defender_reaction",
+        toSubphase: "fight"
+      });
+      if (!hasUnresolvedActivePlayerFight(nextState)) {
+        pushPhaseChanged(fromPhase, toPhase);
+        nextState.phase = "movement";
+        nextState.assaultSubphase = null;
+        runMovementPhaseStart(nextState, events, rng);
+        nextState.phaseStartModelsRemaining = Object.fromEntries(
+          Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+        );
+        normalizeEngagementState(nextState);
+        nextState.rngState = rng.getState();
+        pushPhaseChanged("assault", "movement");
+        return { nextState, events };
       }
+    }
+    if (toPhase === "movement") {
+      runMovementPhaseStart(nextState, events, rng);
     }
     nextState.phaseStartModelsRemaining = Object.fromEntries(
       Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
     );
     normalizeEngagementState(nextState);
     nextState.rngState = rng.getState();
-    events.push({
-      type: "PhaseChanged",
-      fromPhase,
-      toPhase,
-      turnNumber: nextState.turnNumber,
-      activePlayerId: nextState.activePlayerId
-    });
+    pushPhaseChanged(fromPhase, toPhase);
     return { nextState, events };
   }
 
@@ -931,10 +1198,11 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       }
     }
 
+    const declaredWeaponId = weaponIds.size === 1 ? (weaponIds.values().next().value as string) : "mixed";
     nextState.pendingShooting = {
       attackerId: attacker.id,
       targetId: target.id,
-      weaponId: weaponIds.size === 1 ? (weaponIds.values().next().value as string) : "mixed",
+      weaponId: declaredWeaponId,
       distance: dist,
       targetInCover: coverSave !== null
     };
@@ -960,7 +1228,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       type: "ShootingDeclared",
       attackerId: attacker.id,
       targetId: target.id,
-      weaponId: attacker.weapon.id,
+      weaponId: declaredWeaponId,
       distance: dist,
       targetInCover: coverSave !== null,
       projectiles
@@ -993,6 +1261,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       }
     }
     const shots = shotSources.length;
+    const firedRapidFire = shotSources.some((source) => source.weapon.type === "rapid_fire");
     const ballisticShots = shotSources.filter((source) => !source.weapon.template);
     const templateShots = shotSources.filter((source) => Boolean(source.weapon.template));
     const toHitRolls = rollD6(rng, ballisticShots.length);
@@ -1125,7 +1394,8 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       ...attacker,
       status: {
         ...attacker.status,
-        hasShot: true
+        hasShot: true,
+        firedRapidFire: attacker.status.firedRapidFire || firedRapidFire
       }
     };
     nextState.units[target.id] = casualtyAllocation.updatedUnit;
@@ -1268,20 +1538,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     const chargerTo = { ...movedCharger.pos };
     const chargerMovedDistance = distance(chargerFrom, chargerTo);
 
-    // Defender reaction must validate overlap against charger's new model positions.
-    nextState.units[charger.id] = movedCharger;
-    const defenderFrom = { ...target.pos };
-    const reactionMove = resolveChargePerModel(nextState, target, movedCharger, MAX_DEFENDER_REACTION_DISTANCE_INCHES);
-    const reactedTarget: UnitState = {
-      ...reactionMove.moved,
-      status: {
-        ...reactionMove.moved.status
-      }
-    };
-    const defenderTo = { ...reactedTarget.pos };
-    const defenderMovedDistance = distance(defenderFrom, defenderTo);
-
-    const success = minModelEdgeDistance(movedCharger, reactedTarget) <= 0.01;
+    const success = minModelEdgeDistance(movedCharger, target) <= 0.01;
 
     nextState.units[charger.id] = success
       ? addEngagement(
@@ -1304,17 +1561,17 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     nextState.units[target.id] = success
       ? addEngagement(
           {
-            ...reactedTarget,
+            ...target,
             status: {
-              ...reactedTarget.status,
+              ...target.status,
               hasFought: false
             }
           },
           charger.id
         )
-      : reactedTarget;
+      : target;
     nextState.pendingCharge = null;
-    nextState.pendingMelee = success ? { attackerId: charger.id, defenderId: target.id } : null;
+    nextState.pendingMelee = null;
     normalizeEngagementState(nextState);
     nextState.rngState = rng.getState();
 
@@ -1328,22 +1585,6 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       movedDistance: chargerMovedDistance,
       chargeDistance: MAX_CHARGE_DISTANCE_INCHES
     });
-    if (defenderMovedDistance > 1e-6) {
-      events.push({
-        type: "DistanceMeasured",
-        unitId: target.id,
-        from: defenderFrom,
-        to: defenderTo,
-        distance: defenderMovedDistance
-      });
-      events.push({
-        type: "UnitMoved",
-        unitId: target.id,
-        from: defenderFrom,
-        to: defenderTo,
-        movedDistance: defenderMovedDistance
-      });
-    }
     pushCoherencyEvent(events, nextState.units[charger.id]);
     pushCoherencyEvent(events, nextState.units[target.id]);
 
@@ -1434,7 +1675,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         let hits = 0;
         const woundsByAp: number[] = [];
         for (const sourceModel of sourceModels) {
-          const perModelAttacks = (sourceModel.attacks ?? sourceUnit.attacksPerModel) + (sourceHasChargeBonus ? 1 : 0);
+          const perModelAttacks = meleeAttackCountForModel(sourceUnit, sourceModel, sourceHasChargeBonus);
           attacks += perModelAttacks;
           const hitThreshold = meleeHitThreshold(
             modelWeaponSkill(sourceUnit, sourceModel),

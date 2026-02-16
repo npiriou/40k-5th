@@ -13,6 +13,31 @@ import {
   withUnitPosition
 } from "./core-helpers";
 
+function assaultSubphase(state: GameState): "charge" | "defender_reaction" | "fight" {
+  if (state.phase !== "assault") {
+    return "charge";
+  }
+  // Legacy compatibility: older fixtures that set phase="assault" without a subphase
+  // are treated as fight-time states.
+  return state.assaultSubphase ?? "fight";
+}
+
+function hasUnresolvedActivePlayerFight(state: GameState): boolean {
+  for (const unit of Object.values(state.units)) {
+    if (unit.ownerId !== state.activePlayerId || unit.modelsRemaining <= 0 || unit.status.hasFought || !unit.status.locked) {
+      continue;
+    }
+    const hasEngagedEnemy = unit.engagedWith.some((enemyId) => {
+      const enemy = state.units[enemyId];
+      return Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== unit.ownerId);
+    });
+    if (hasEngagedEnemy) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function clampMoveDistance(from: { x: number; y: number }, to: { x: number; y: number }, maxDistance: number): { x: number; y: number } {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
@@ -128,6 +153,36 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
   }
 
   if (action.type === "EndPhase") {
+    if (state.phase !== "assault") {
+      return { ok: true };
+    }
+
+    const subphase = assaultSubphase(state);
+    if (subphase === "defender_reaction") {
+      return { ok: false, reason: "Defender reaction is fully automated." };
+    }
+    if (subphase === "charge") {
+      if (state.pendingCharge) {
+        return { ok: false, reason: "Resolve pending charge before ending charge subphase." };
+      }
+      if (state.pendingConsolidation) {
+        return { ok: false, reason: "Resolve pending consolidation first." };
+      }
+      return { ok: true };
+    }
+
+    if (state.pendingCharge) {
+      return { ok: false, reason: "Resolve pending charge before ending assault phase." };
+    }
+    if (state.pendingMelee) {
+      return { ok: false, reason: "Resolve pending melee before ending assault phase." };
+    }
+    if (state.pendingConsolidation) {
+      return { ok: false, reason: "Resolve pending consolidation first." };
+    }
+    if (hasUnresolvedActivePlayerFight(state)) {
+      return { ok: false, reason: "All active-player fights must be resolved before ending assault phase." };
+    }
     return { ok: true };
   }
 
@@ -140,6 +195,41 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     }
     if (state.pendingShooting.attackerId !== action.attackerId) {
       return { ok: false, reason: "ResolveShooting attacker does not match pending declaration." };
+    }
+    return { ok: true };
+  }
+
+  if (action.type === "SetUnitShootingMode") {
+    if (state.phase !== "shooting") {
+      return { ok: false, reason: "SetUnitShootingMode is only legal during shooting phase." };
+    }
+    const unit = state.units[action.unitId];
+    if (!unit) {
+      return { ok: false, reason: "Unit does not exist." };
+    }
+    if (unit.ownerId !== state.activePlayerId) {
+      return { ok: false, reason: "Unit is not controlled by the active player." };
+    }
+    if (unit.modelsRemaining <= 0) {
+      return { ok: false, reason: "Unit has no remaining models." };
+    }
+    if (unit.status.hasShot) {
+      return { ok: false, reason: "Unit already shot this turn." };
+    }
+    if (state.pendingShooting) {
+      return { ok: false, reason: "Resolve pending shooting before changing shooting mode." };
+    }
+    if (action.mode === "sidearm") {
+      if (unit.unitDefId !== "sm_tactical_squad_aobr") {
+        return { ok: false, reason: "Only tactical squads currently support sidearm shooting mode." };
+      }
+      const hasSidearmOption = activeModels(unit).some((model) => {
+        const baseWeapon = model.rangedWeapon ?? unit.weapon;
+        return baseWeapon.id === "w_boltgun" && baseWeapon.type === "rapid_fire";
+      });
+      if (!hasSidearmOption) {
+        return { ok: false, reason: "Unit has no sidearm shooting option." };
+      }
     }
     return { ok: true };
   }
@@ -183,6 +273,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     if (state.phase !== "assault") {
       return { ok: false, reason: "ResolveCharge is only legal during assault phase." };
     }
+    if (assaultSubphase(state) !== "charge") {
+      return { ok: false, reason: "ResolveCharge is only legal during charge subphase." };
+    }
     if (state.pendingConsolidation) {
       return { ok: false, reason: "Resolve pending consolidation first." };
     }
@@ -199,6 +292,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     if (state.phase !== "assault") {
       return { ok: false, reason: "ResolveMelee is only legal during assault phase." };
     }
+    if (assaultSubphase(state) !== "fight") {
+      return { ok: false, reason: "ResolveMelee is only legal during fight subphase." };
+    }
     if (state.pendingConsolidation) {
       return { ok: false, reason: "Resolve pending consolidation first." };
     }
@@ -214,13 +310,6 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     }
     if (attacker.status.hasFought) {
       return { ok: false, reason: "Unit has already fought this assault phase." };
-    }
-
-    if (state.pendingMelee) {
-      if (state.pendingMelee.attackerId !== action.attackerId) {
-        return { ok: false, reason: "ResolveMelee attacker does not match pending melee." };
-      }
-      return { ok: true };
     }
 
     if (!attacker.status.locked) {
@@ -241,14 +330,14 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     return { ok: false, reason: "No pending advance declaration." };
   }
 
-  const actorId =
-    action.type === "MoveUnit"
-      ? action.unitId
-      : action.type === "DeclareAdvance"
-        ? action.unitId
-      : action.type === "DeclareShooting"
-        ? action.attackerId
-        : action.chargerId;
+  let actorId: string;
+  if (action.type === "MoveUnit" || action.type === "DeclareAdvance") {
+    actorId = action.unitId;
+  } else if (action.type === "DeclareShooting") {
+    actorId = action.attackerId;
+  } else {
+    actorId = action.chargerId;
+  }
   const actor = state.units[actorId];
   if (!actor) {
     return { ok: false, reason: "Unit does not exist." };
@@ -378,6 +467,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
   if (state.phase !== "assault") {
     return { ok: false, reason: "DeclareCharge is only legal during assault phase." };
   }
+  if (assaultSubphase(state) !== "charge") {
+    return { ok: false, reason: "DeclareCharge is only legal during charge subphase." };
+  }
 
   if (state.pendingCharge || state.pendingMelee) {
     return { ok: false, reason: "Another assault sequence is already pending." };
@@ -399,6 +491,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
   }
   if (actor.status.hasRun) {
     return { ok: false, reason: "Units that advanced cannot charge this assault phase." };
+  }
+  if (actor.status.firedRapidFire) {
+    return { ok: false, reason: "Units that fired rapid fire weapons cannot charge this assault phase." };
   }
 
   const target = state.units[action.targetId];

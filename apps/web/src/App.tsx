@@ -12,12 +12,17 @@ const ASSAULT_PHASE_GAP_MS = 500;
 const ASSAULT_INIT_GAP_MS = 500;
 const MODEL_MOVE_DURATION_MS = 150;
 const DEPLOYMENT_PADDING = 1.2;
+const AUTO_DEPLOY_MIN_FRIENDLY_GAP_INCHES = 4;
+const AUTO_DEPLOY_MIN_ENEMY_GAP_INCHES = 12;
+const AUTO_DEPLOY_ATTEMPTS_PER_UNIT = 300;
+const AUTO_DEPLOY_RESTART_ATTEMPTS = 120;
 const AI_PHASE_CHANGE_DELAY_MS = 2000;
 const AI_SHOOTING_ANIMATION_WAIT_MS = 900;
 const AI_MELEE_ANIMATION_WAIT_MS = 1600;
 const AI_CHARGE_FAIL_ANIMATION_WAIT_MS = 500;
 const AI_MIN_MOVE_ANIMATION_WAIT_MS = 450;
 const AI_ASSAULT_RESOLVE_BUFFER_MS = 350;
+const DEFENDER_REACTION_SETTLE_MIN_MS = 700;
 
 function clampDestination(from: { x: number; y: number }, to: { x: number; y: number }, maxDistance: number): { x: number; y: number } {
   const dx = to.x - from.x;
@@ -46,6 +51,28 @@ function factionLabel(ownerId: string | null | undefined): string {
     return "Orks";
   }
   return ownerId;
+}
+
+function assaultSubphase(state: GameState): "charge" | "defender_reaction" | "fight" {
+  if (state.phase !== "assault") {
+    return "charge";
+  }
+  return state.assaultSubphase ?? "fight";
+}
+
+function hasUnresolvedAssaultFight(state: GameState): boolean {
+  if (state.phase !== "assault" || assaultSubphase(state) !== "fight") {
+    return false;
+  }
+  return Object.values(state.units).some((unit) => {
+    if (unit.ownerId !== state.activePlayerId || unit.modelsRemaining <= 0 || unit.status.hasFought || !unit.status.locked) {
+      return false;
+    }
+    return unit.engagedWith.some((enemyId) => {
+      const enemy = state.units[enemyId];
+      return Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== unit.ownerId);
+    });
+  });
 }
 
 type SceneMode = "start" | "deploy" | "battle" | "end";
@@ -323,6 +350,7 @@ export function App() {
   const [movementResolvePending, setMovementResolvePending] = useState(false);
   const [chargeResolvePending, setChargeResolvePending] = useState(false);
   const [meleeResolvePending, setMeleeResolvePending] = useState(false);
+  const [assaultTransitionPending, setAssaultTransitionPending] = useState(false);
   const [topStepLabel, setTopStepLabel] = useState<string>("Movement: Awaiting order");
   const rng = useMemo(() => createRng(42), []);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -331,6 +359,7 @@ export function App() {
   const moveResolveTimerRef = useRef<number | null>(null);
   const chargeResolveTimerRef = useRef<number | null>(null);
   const meleeResolveTimerRef = useRef<number | null>(null);
+  const assaultTransitionTimerRef = useRef<number | null>(null);
   const aiWorkerRef = useRef<Worker | null>(null);
   const aiRequestIdRef = useRef(0);
   const aiBusyRef = useRef(false);
@@ -437,6 +466,39 @@ export function App() {
     return moved;
   };
 
+  const defenderReactionTimelineMs = (beforeState: GameState, result: ActionResult): number => {
+    const enteredReaction = result.events.some(
+      (event) =>
+        event.type === "AssaultSubphaseChanged" &&
+        event.fromSubphase === "charge" &&
+        event.toSubphase === "defender_reaction"
+    );
+    if (!enteredReaction) {
+      return 0;
+    }
+    const movedUnitIds = result.events
+      .filter((event): event is Extract<Event, { type: "UnitMoved" }> => event.type === "UnitMoved")
+      .map((event) => event.unitId);
+    let cursorMs = 0;
+    for (const unitId of movedUnitIds) {
+      const movedModels = movedModelCount(beforeState.units[unitId], result.nextState.units[unitId]);
+      cursorMs += Math.max(MODEL_MOVE_DURATION_MS, movedModels * MODEL_MOVE_DURATION_MS);
+      cursorMs += ASSAULT_PHASE_GAP_MS;
+    }
+    return Math.max(DEFENDER_REACTION_SETTLE_MIN_MS, cursorMs);
+  };
+
+  const scheduleDefenderReactionSteps = (beforeState: GameState, result: ActionResult): number => {
+    const timelineMs = defenderReactionTimelineMs(beforeState, result);
+    if (timelineMs <= 0) {
+      return 0;
+    }
+    clearTopStepTimers();
+    scheduleTopStep(0, "Assault: Defender reaction");
+    scheduleTopStep(timelineMs, "Assault: Fight order selection");
+    return timelineMs;
+  };
+
   const armAiCooldownWake = (): void => {
     if (aiCooldownTimerRef.current !== null) {
       window.clearTimeout(aiCooldownTimerRef.current);
@@ -491,8 +553,14 @@ export function App() {
   const aiPostActionDelayMs = (action: Action, beforeState: GameState, result: ActionResult): number => {
     let delayMs = 0;
 
-    if (action.type === "EndPhase" || result.events.some((event) => event.type === "PhaseChanged")) {
+    if (result.events.some((event) => event.type === "PhaseChanged")) {
       delayMs = Math.max(delayMs, AI_PHASE_CHANGE_DELAY_MS);
+    }
+    if (action.type === "EndPhase") {
+      const reactionTimelineMs = defenderReactionTimelineMs(beforeState, result);
+      if (reactionTimelineMs > 0) {
+        delayMs = Math.max(delayMs, reactionTimelineMs + AI_ASSAULT_RESOLVE_BUFFER_MS);
+      }
     }
 
     if (action.type === "MoveUnit" || action.type === "ConsolidateUnit") {
@@ -603,36 +671,113 @@ export function App() {
   };
 
   const autoDeploy = (baseState: GameState): GameState => {
-    let next = baseState;
-    const leftX = Math.max(DEPLOYMENT_PADDING + 1, baseState.board.width * 0.22);
-    const rightX = Math.min(baseState.board.width - DEPLOYMENT_PADDING - 1, baseState.board.width * 0.78);
-    const p1Units = Object.values(baseState.units)
-      .filter((unit) => unit.ownerId === "player-1")
-      .sort((a, b) => a.name.localeCompare(b.name));
-    const p2Units = Object.values(baseState.units)
-      .filter((unit) => unit.ownerId === "player-2")
-      .sort((a, b) => a.name.localeCompare(b.name));
-    for (let i = 0; i < p1Units.length; i += 1) {
-      const unit = p1Units[i];
-      if (!unit) {
+    type DeployPlacement = {
+      id: string;
+      pos: { x: number; y: number };
+      radius: number;
+    };
+
+    const randomBetween = (min: number, max: number): number => min + Math.random() * (max - min);
+
+    const boundsForOwner = (ownerId: string, radius: number): { minX: number; maxX: number; minY: number; maxY: number } => {
+      const middle = baseState.board.width / 2;
+      const minY = DEPLOYMENT_PADDING + radius;
+      const maxY = baseState.board.height - DEPLOYMENT_PADDING - radius;
+      if (ownerId === "player-1") {
+        return {
+          minX: DEPLOYMENT_PADDING + radius,
+          maxX: middle - DEPLOYMENT_PADDING - radius,
+          minY,
+          maxY
+        };
+      }
+      return {
+        minX: middle + DEPLOYMENT_PADDING + radius,
+        maxX: baseState.board.width - DEPLOYMENT_PADDING - radius,
+        minY,
+        maxY
+      };
+    };
+
+    const hasRequiredSpacing = (
+      candidate: { x: number; y: number },
+      candidateRadius: number,
+      allies: DeployPlacement[],
+      enemies: DeployPlacement[]
+    ): boolean => {
+      for (const ally of allies) {
+        const minCenterDistance = candidateRadius + ally.radius + AUTO_DEPLOY_MIN_FRIENDLY_GAP_INCHES;
+        if (Math.hypot(candidate.x - ally.pos.x, candidate.y - ally.pos.y) < minCenterDistance) {
+          return false;
+        }
+      }
+      for (const enemy of enemies) {
+        const minCenterDistance = candidateRadius + enemy.radius + AUTO_DEPLOY_MIN_ENEMY_GAP_INCHES;
+        if (Math.hypot(candidate.x - enemy.pos.x, candidate.y - enemy.pos.y) <= minCenterDistance) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const placeOwnerUnits = (
+      nextState: GameState,
+      ownerId: "player-1" | "player-2",
+      enemyPlacements: DeployPlacement[]
+    ): { nextState: GameState; placements: DeployPlacement[] } | null => {
+      const units = Object.values(nextState.units)
+        .filter((unit) => unit.ownerId === ownerId)
+        .sort((a, b) => b.radius - a.radius || a.name.localeCompare(b.name));
+      const placements: DeployPlacement[] = [];
+      let working = nextState;
+      for (const unit of units) {
+        const bounds = boundsForOwner(ownerId, unit.radius);
+        if (bounds.maxX <= bounds.minX || bounds.maxY <= bounds.minY) {
+          return null;
+        }
+        let placed = false;
+        for (let attempt = 0; attempt < AUTO_DEPLOY_ATTEMPTS_PER_UNIT; attempt += 1) {
+          const candidate = {
+            x: randomBetween(bounds.minX, bounds.maxX),
+            y: randomBetween(bounds.minY, bounds.maxY)
+          };
+          if (!hasRequiredSpacing(candidate, unit.radius, placements, enemyPlacements)) {
+            continue;
+          }
+          placements.push({ id: unit.id, pos: candidate, radius: unit.radius });
+          working = moveUnitTo(working, unit.id, candidate);
+          placed = true;
+          break;
+        }
+        if (!placed) {
+          return null;
+        }
+      }
+      return { nextState: working, placements };
+    };
+
+    for (let restart = 0; restart < AUTO_DEPLOY_RESTART_ATTEMPTS; restart += 1) {
+      const player1Placed = placeOwnerUnits(baseState, "player-1", []);
+      if (!player1Placed) {
         continue;
       }
-      const y = (baseState.board.height / (p1Units.length + 1)) * (i + 1);
-      next = moveUnitTo(next, unit.id, { x: leftX, y });
-    }
-    for (let i = 0; i < p2Units.length; i += 1) {
-      const unit = p2Units[i];
-      if (!unit) {
+      const player2Placed = placeOwnerUnits(player1Placed.nextState, "player-2", player1Placed.placements);
+      if (!player2Placed) {
         continue;
       }
-      const y = (baseState.board.height / (p2Units.length + 1)) * (i + 1);
-      next = moveUnitTo(next, unit.id, { x: rightX, y });
+      return player2Placed.nextState;
     }
-    return next;
+
+    return baseState;
   };
 
   const startMatch = (): void => {
     clearTopStepTimers();
+    if (assaultTransitionTimerRef.current !== null) {
+      window.clearTimeout(assaultTransitionTimerRef.current);
+      assaultTransitionTimerRef.current = null;
+    }
+    setAssaultTransitionPending(false);
     const baseState = createInitialState(42);
     const playerId = selectedFaction === "space_marines" ? "player-1" : "player-2";
     const aiId = opponentMode === "ai" ? (playerId === "player-1" ? "player-2" : "player-1") : null;
@@ -696,8 +841,17 @@ export function App() {
       setTopStepLabel("Shooting: Awaiting order");
       return;
     }
-    setTopStepLabel("Assault: Awaiting action");
-  }, [mode, state.phase]);
+    const subphase = assaultSubphase(state);
+    if (subphase === "charge") {
+      setTopStepLabel("Assault: Charge declarations");
+      return;
+    }
+    if (subphase === "defender_reaction") {
+      setTopStepLabel("Assault: Defender reaction");
+      return;
+    }
+    setTopStepLabel("Assault: Fight order selection");
+  }, [mode, state.phase, state.assaultSubphase]);
 
   useEffect(() => {
     stateRef.current = state;
@@ -770,6 +924,10 @@ export function App() {
         window.clearTimeout(meleeResolveTimerRef.current);
         meleeResolveTimerRef.current = null;
       }
+      if (assaultTransitionTimerRef.current !== null) {
+        window.clearTimeout(assaultTransitionTimerRef.current);
+        assaultTransitionTimerRef.current = null;
+      }
       aiWorkerRef.current?.terminate();
       aiWorkerRef.current = null;
       aiBusyRef.current = false;
@@ -804,6 +962,11 @@ export function App() {
       meleeResolveTimerRef.current = null;
       setMeleeResolvePending(false);
     }
+    if (state.phase !== "assault" && assaultTransitionTimerRef.current !== null) {
+      window.clearTimeout(assaultTransitionTimerRef.current);
+      assaultTransitionTimerRef.current = null;
+      setAssaultTransitionPending(false);
+    }
   }, [state.phase]);
 
   const dispatch = (action: Action, source: "human" | "ai" = "human"): ActionResult => {
@@ -831,6 +994,12 @@ export function App() {
       }
       if (event.type === "PhaseChanged") {
         return `${event.type}: ${event.fromPhase} -> ${event.toPhase} (T${event.turnNumber}, ${factionLabel(event.activePlayerId)})`;
+      }
+      if (event.type === "AssaultSubphaseChanged") {
+        return `${event.type}: ${event.fromSubphase} -> ${event.toSubphase}`;
+      }
+      if (event.type === "UnitShootingModeSet") {
+        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} -> ${event.mode === "sidearm" ? "sidearm" : "default"}`;
       }
       if (event.type === "PileInMoved") {
         return `${event.type}: ${unitLabel(event.unitId, result.nextState)} -> ${unitLabel(event.towardUnitId, result.nextState)} (${event.movedDistance.toFixed(2)}")`;
@@ -946,6 +1115,23 @@ export function App() {
       });
     }
 
+    if (action.type === "EndPhase") {
+      const reactionDelayMs = scheduleDefenderReactionSteps(beforeState, result);
+      if (assaultTransitionTimerRef.current !== null) {
+        window.clearTimeout(assaultTransitionTimerRef.current);
+        assaultTransitionTimerRef.current = null;
+      }
+      if (reactionDelayMs > 0) {
+        setAssaultTransitionPending(true);
+        assaultTransitionTimerRef.current = window.setTimeout(() => {
+          assaultTransitionTimerRef.current = null;
+          setAssaultTransitionPending(false);
+        }, reactionDelayMs);
+      } else {
+        setAssaultTransitionPending(false);
+      }
+    }
+
     setEvents((prevEvents) => [...lines, ...prevEvents].slice(0, 10));
 
     if (source === "ai") {
@@ -1016,31 +1202,20 @@ export function App() {
       if (current.phase !== "assault") {
         return;
       }
+      if (assaultSubphase(current) !== "charge") {
+        return;
+      }
       if (!current.pendingCharge || current.pendingCharge.chargerId !== chargerId) {
         return;
       }
-      const beforeChargeState = current;
       const charge = dispatch({ type: "ResolveCharge", chargerId }, source);
       const chargeResolved = charge.events.find(
         (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
       );
       if (chargeResolved?.success) {
-        const attackerMovedModels = movedModelCount(
-          beforeChargeState.units[chargerId],
-          charge.nextState.units[chargerId]
-        );
-        const defenderMovedModels = movedModelCount(
-          beforeChargeState.units[chargeResolved.targetId],
-          charge.nextState.units[chargeResolved.targetId]
-        );
-        const attackerDurationMs = attackerMovedModels * MODEL_MOVE_DURATION_MS;
-        const defenderDurationMs = defenderMovedModels * MODEL_MOVE_DURATION_MS;
         clearTopStepTimers();
         scheduleTopStep(0, "Assault: Charge move");
-        scheduleTopStep(attackerDurationMs + ASSAULT_PHASE_GAP_MS, "Assault: Defender reaction");
-        const meleeDelayMs = attackerDurationMs + ASSAULT_PHASE_GAP_MS + defenderDurationMs + ASSAULT_PHASE_GAP_MS;
-        scheduleTopStep(meleeDelayMs, "Assault: Initiative resolution");
-        queueResolveMelee(chargerId, Math.max(MELEE_RESOLVE_DELAY_MS, meleeDelayMs), source);
+        scheduleTopStep(Math.max(ASSAULT_PHASE_GAP_MS, MODEL_MOVE_DURATION_MS), "Assault: Charge declared");
       } else {
         setTopStepLabel("Assault: Charge failed");
       }
@@ -1063,6 +1238,9 @@ export function App() {
       setMeleeResolvePending(false);
       const current = stateRef.current;
       if (current.phase !== "assault") {
+        return;
+      }
+      if (assaultSubphase(current) !== "fight") {
         return;
       }
       const attacker = current.units[attackerId];
@@ -1191,7 +1369,8 @@ export function App() {
       shootingResolvePending ||
       movementResolvePending ||
       chargeResolvePending ||
-      meleeResolvePending
+      meleeResolvePending ||
+      assaultTransitionPending
     ) {
       return;
     }
@@ -1226,6 +1405,7 @@ export function App() {
     worker.postMessage(request);
   }, [
     aiPlayerId,
+    assaultTransitionPending,
     chargeResolvePending,
     meleeResolvePending,
     mode,
@@ -1262,13 +1442,17 @@ export function App() {
       shootingResolveTimerRef.current !== null ||
       moveResolveTimerRef.current !== null ||
       chargeResolveTimerRef.current !== null ||
-      meleeResolveTimerRef.current !== null
+      meleeResolveTimerRef.current !== null ||
+      assaultTransitionTimerRef.current !== null
     ) {
       return;
     }
 
     if (currentState.phase !== "shooting") {
       if (currentState.phase === "assault") {
+        if (assaultSubphase(currentState) === "defender_reaction") {
+          return;
+        }
         const pendingConsolidation = currentState.pendingConsolidation;
         if (pendingConsolidation) {
           selectClickedUnit();
@@ -1292,10 +1476,15 @@ export function App() {
           return;
         }
 
-        if (selectedUnit.status.locked) {
-          if (selectedUnit.engagedWith.includes(clickedUnit.id)) {
+        if (assaultSubphase(currentState) === "fight") {
+          if (selectedUnit.status.locked && selectedUnit.engagedWith.includes(clickedUnit.id)) {
             queueResolveMelee(selectedId);
           }
+          return;
+        }
+
+        if (selectedUnit.status.locked) {
+          selectClickedUnit();
           return;
         }
 
@@ -1411,7 +1600,8 @@ export function App() {
             shootingResolveTimerRef.current !== null ||
             moveResolveTimerRef.current !== null ||
             chargeResolveTimerRef.current !== null ||
-            meleeResolveTimerRef.current !== null
+            meleeResolveTimerRef.current !== null ||
+            assaultTransitionTimerRef.current !== null
           ) {
             return;
           }
@@ -1487,6 +1677,11 @@ export function App() {
             meleeResolveTimerRef.current = null;
             setMeleeResolvePending(false);
           }
+          if (assaultTransitionTimerRef.current !== null) {
+            window.clearTimeout(assaultTransitionTimerRef.current);
+            assaultTransitionTimerRef.current = null;
+            setAssaultTransitionPending(false);
+          }
           setSelectedModelId(null);
           dispatch({ type: "ClearSelection" });
         },
@@ -1539,6 +1734,7 @@ export function App() {
   const activeFaction = factionLabel(themeOwnerId);
   const hudThemeClass = activeFaction === "Space Marines" ? "theme-marines" : activeFaction === "Orks" ? "theme-orks" : "";
   const aiTurn = isAiActiveTurn(state, mode, aiPlayerId);
+  const assaultStep = assaultSubphase(state);
   const pendingLabel = state.pendingAdvance
     ? `Advance pending: move ${unitLabel(state.pendingAdvance.unitId, state)} up to ${state.pendingAdvance.maxDistance}".`
     : shootingResolvePending
@@ -1549,6 +1745,8 @@ export function App() {
           ? "Resolving charge..."
           : meleeResolvePending
             ? "Resolving melee..."
+            : assaultTransitionPending
+              ? "Resolving defender reaction..."
             : null;
   const aiActivityLabel = aiTurn ? (aiThinking ? "AI thinking..." : aiStatus || "AI acting") : null;
   const selectedStatus = selectedUnit
@@ -1559,6 +1757,7 @@ export function App() {
         selectedUnit.status.hasMoved ? "Moved" : null,
         selectedUnit.status.hasRun ? "Advanced" : null,
         selectedUnit.status.hasShot ? "Shot" : null,
+        selectedUnit.status.firedRapidFire ? "Fired Rapid Fire" : null,
         selectedUnit.status.hasCharged ? "Charged" : null,
         selectedUnit.status.hasFought ? "Fought" : null
       ].filter((value): value is string => Boolean(value))
@@ -1585,6 +1784,7 @@ export function App() {
   const chargeActionDisabled =
     mode !== "battle" ||
     state.phase !== "assault" ||
+    assaultStep !== "charge" ||
     !selectedUnit ||
     selectedUnit.ownerId !== state.activePlayerId ||
     selectedUnit.status.hasRun ||
@@ -1592,17 +1792,40 @@ export function App() {
     selectedUnit.status.locked ||
     selectedUnit.status.hasCharged ||
     Boolean(state.pendingCharge) ||
-    Boolean(state.pendingMelee) ||
     Boolean(state.pendingConsolidation) ||
     Boolean(pendingLabel) ||
     aiTurn;
   const chargeActionHint = !selectedUnit
     ? "Select a unit first."
+    : assaultStep !== "charge"
+      ? "Charge declarations are only available in the charge subphase."
     : selectedUnit.status.hasRun
       ? "This unit advanced in shooting and cannot charge this assault phase."
       : chargeActionDisabled
         ? "Charge currently unavailable."
         : "Select an enemy unit on the board to declare charge.";
+  const unresolvedAssaultFight = hasUnresolvedAssaultFight(state);
+  const tacticalSidearmToggleAvailable = selectedUnit?.unitDefId === "sm_tactical_squad_aobr";
+  const tacticalSidearmToggleDisabled =
+    !selectedUnit ||
+    !tacticalSidearmToggleAvailable ||
+    mode !== "battle" ||
+    state.phase !== "shooting" ||
+    selectedUnit.ownerId !== state.activePlayerId ||
+    selectedUnit.status.hasShot ||
+    aiTurn ||
+    Boolean(state.pendingShooting) ||
+    Boolean(state.pendingAdvance) ||
+    Boolean(pendingLabel);
+  const tacticalShootingModeLabel = selectedUnit?.shootingMode === "sidearm" ? "Pistols" : "Boltguns";
+  const endPhaseButtonLabel =
+    mode === "battle" && state.phase === "assault" && assaultStep === "charge" ? "End Charge Subphase" : "End Phase";
+  const endPhaseDisabled =
+    mode !== "battle" ||
+    Boolean(pendingLabel) ||
+    aiTurn ||
+    Boolean(state.pendingAdvance) ||
+    unresolvedAssaultFight;
 
   const handleAdvanceClick = (): void => {
     if (!selectedUnit || advanceActionDisabled) {
@@ -1618,20 +1841,40 @@ export function App() {
     setEvents((prevEvents) => [`Charge primed: click an enemy unit to declare target.`, ...prevEvents].slice(0, 10));
   };
 
+  const handleEndPhaseClick = (): void => {
+    if (endPhaseDisabled) {
+      return;
+    }
+    dispatch({ type: "EndPhase" });
+  };
+
+  const handleToggleTacticalShootingMode = (): void => {
+    if (!selectedUnit || tacticalSidearmToggleDisabled) {
+      return;
+    }
+    dispatch({
+      type: "SetUnitShootingMode",
+      unitId: selectedUnit.id,
+      mode: selectedUnit.shootingMode === "sidearm" ? "default" : "sidearm"
+    });
+  };
+
   return (
     <div className={`app-shell ${hudThemeClass}`}>
       <button
         className="phase-button floating-end-phase"
-        onClick={() => dispatch({ type: "EndPhase" })}
-        disabled={mode !== "battle" || Boolean(pendingLabel) || aiTurn || Boolean(state.pendingAdvance)}
+        onClick={handleEndPhaseClick}
+        disabled={endPhaseDisabled}
       >
-        End Phase
+        {endPhaseButtonLabel}
       </button>
       <header className="top-banner">
         <div className="top-banner-turn">{mode === "battle" ? `Turn ${state.turnNumber}` : mode === "deploy" ? "Deployment" : "Setup"}</div>
         <div className="top-banner-main">
           {mode === "battle"
-            ? `${factionLabel(state.activePlayerId)} ${state.phase} phase`
+            ? `${factionLabel(state.activePlayerId)} ${state.phase} phase${
+                state.phase === "assault" ? ` (${assaultStep.replaceAll("_", " ")})` : ""
+              }`
             : mode === "deploy"
               ? `${factionLabel(deployCurrentUnit?.ownerId)} deploying`
               : mode === "end"
@@ -1831,7 +2074,7 @@ export function App() {
                 <div className="hud-actions-note">{advanceActionHint}</div>
               </>
             ) : null}
-            {mode === "battle" && state.phase === "assault" ? (
+            {mode === "battle" && state.phase === "assault" && assaultStep === "charge" ? (
               <>
                 <button type="button" className="phase-button hud-action-button" onClick={handleChargeClick} disabled={chargeActionDisabled}>
                   Charge (Click Enemy)
@@ -1839,7 +2082,7 @@ export function App() {
                 <div className="hud-actions-note">{chargeActionHint}</div>
               </>
             ) : null}
-            {mode !== "battle" || (state.phase !== "shooting" && state.phase !== "assault") ? (
+            {mode !== "battle" || (state.phase !== "shooting" && !(state.phase === "assault" && assaultStep === "charge")) ? (
               <div className="hud-actions-empty">No direct panel actions in this phase.</div>
             ) : null}
           </div>
@@ -1872,6 +2115,21 @@ export function App() {
           </section>
           <section className="hud-loadout">
           <div className="hud-label">Inventory</div>
+          {tacticalSidearmToggleAvailable ? (
+            <>
+              <button
+                type="button"
+                className="phase-button hud-action-button"
+                onClick={handleToggleTacticalShootingMode}
+                disabled={tacticalSidearmToggleDisabled}
+              >
+                Tactical Shooting Mode: {tacticalShootingModeLabel}
+              </button>
+              <div className="hud-actions-note">
+                Boltguns (Rapid Fire) are default. Switch to pistols to keep charge eligibility after shooting.
+              </div>
+            </>
+          ) : null}
           <div className="inventory-grid">
             {selectedInventory.length > 0 ? (
               selectedInventory.map((item) => (
@@ -1904,16 +2162,13 @@ export function App() {
           <div className="hud-label">Status</div>
           <div>Active: {mode === "battle" ? factionLabel(state.activePlayerId) : activeFaction}</div>
           <div>Phase: {mode === "battle" ? state.phase : mode}</div>
+          {mode === "battle" && state.phase === "assault" ? <div>Assault Subphase: {assaultStep.replaceAll("_", " ")}</div> : null}
           <div>Step: {mode === "battle" ? state.step : "-"}</div>
           <div>Controller: {aiTurn ? "AI" : "Human"}</div>
           <div>Unit: {selectedStatus.length > 0 ? selectedStatus.join(", ") : "Ready"}</div>
           {pendingLabel ? <div className="pending-label">{pendingLabel}</div> : null}
           {aiActivityLabel ? <div className="pending-label">{aiActivityLabel}</div> : null}
-          <p className="hint">
-            Left click unit to select. Movement: click board to move. Shooting: select attacker then enemy target, or use Advance and
-            immediately click board to move. Assault: select attacker then enemy to charge, then click engaged enemy to fight. Right
-            click clears selection.
-          </p>
+
           </section>
           </>
         ) : null}

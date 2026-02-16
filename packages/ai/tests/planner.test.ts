@@ -68,15 +68,36 @@ describe("chooseAiAction", () => {
   test("assault phase resolves pending melee for active AI attacker", () => {
     const state = createInitialState(14);
     state.phase = "assault";
+    state.assaultSubphase = "fight";
     state.activePlayerId = "player-2";
     state.pendingMelee = {
       attackerId: "unit-3",
       defenderId: "unit-1"
     };
     state.units["unit-3"]!.status.locked = true;
+    state.units["unit-3"]!.engagedWith = ["unit-1"];
+    state.units["unit-1"]!.status.locked = true;
+    state.units["unit-1"]!.engagedWith = ["unit-3"];
 
     const decision = chooseAiAction(state, "player-2");
     expect(decision?.action).toEqual({ type: "ResolveMelee", attackerId: "unit-3" });
+    if (decision) {
+      expectLegal(state, decision.action);
+    }
+  });
+
+  test("assault charge subphase resolves pending charge before other actions", () => {
+    const state = createInitialState(142);
+    state.phase = "assault";
+    state.assaultSubphase = "charge";
+    state.activePlayerId = "player-1";
+    state.pendingCharge = {
+      chargerId: "unit-1",
+      targetId: "unit-3"
+    };
+
+    const decision = chooseAiAction(state, "player-1");
+    expect(decision?.action).toEqual({ type: "ResolveCharge", chargerId: "unit-1" });
     if (decision) {
       expectLegal(state, decision.action);
     }

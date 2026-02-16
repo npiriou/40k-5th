@@ -29,6 +29,19 @@ Shooting-phase advance flow:
 3. App immediately dispatches `ResolveAdvance { unitId, to }` from board click.
 4. rules-core applies the move capped by the rolled distance and emits movement events.
 
+Shooting weapon mode flow (Tactical Squad):
+1. App dispatches `SetUnitShootingMode { unitId, mode }` from the inventory panel.
+2. rules-core keeps mode in unit state (`default` boltgun profile, or `sidearm` pistol profile for bolter carriers).
+3. `DeclareShooting`/`ResolveShooting` use that mode for per-model weapon selection.
+4. If any rapid fire shots were fired, charge declaration is blocked in assault for that unit.
+
+Assault-phase flow:
+1. Assault enters `charge` subphase.
+2. Active player declares/resolves charges in chosen order.
+3. `EndPhase` transitions to automated `defender_reaction`, then to `fight` (same action, event-driven animation).
+4. Active player chooses fight resolution order via `ResolveMelee`.
+5. `EndPhase` can leave assault only once all active-player fights are resolved.
+
 AI turn flow (M6):
 1. App posts `{ state, aiPlayerId }` to a Web Worker.
 2. Worker calls `chooseAiAction(state, aiPlayerId)` from `packages/ai`.

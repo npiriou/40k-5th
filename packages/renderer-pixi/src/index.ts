@@ -173,7 +173,23 @@ export class PixiBoardRenderer {
   };
 
   private isRulerPhase(phase: GameState["phase"]): boolean {
-    return phase === "movement" || phase === "assault" || (phase === "shooting" && this.state.pendingAdvance !== null);
+    if (phase === "movement") {
+      return true;
+    }
+    if (phase === "shooting") {
+      return this.state.pendingAdvance !== null;
+    }
+    if (phase === "assault") {
+      return this.assaultSubphase() === "charge" || this.state.pendingConsolidation !== null;
+    }
+    return false;
+  }
+
+  private assaultSubphase(): "charge" | "defender_reaction" | "fight" {
+    if (this.state.phase !== "assault") {
+      return "charge";
+    }
+    return this.state.assaultSubphase ?? "fight";
   }
 
   private canShowRulerForSelected(unit: UnitState): boolean {
@@ -196,6 +212,9 @@ export class PixiBoardRenderer {
       return this.state.pendingAdvance?.unitId === unit.id;
     }
     if (this.state.phase === "assault") {
+      if (this.assaultSubphase() !== "charge") {
+        return false;
+      }
       return !unit.status.hasCharged && !unit.status.hasRun && !unit.status.fallingBack && !unit.status.locked;
     }
     return false;
@@ -455,7 +474,7 @@ export class PixiBoardRenderer {
         this.state.phase === "assault" && this.state.pendingConsolidation?.unitId === selectedUnit.id;
       const isShootingAdvance =
         this.state.phase === "shooting" && this.state.pendingAdvance?.unitId === selectedUnit.id;
-      if (this.state.phase === "assault" && !isAssaultConsolidation) {
+      if (this.state.phase === "assault" && this.assaultSubphase() === "charge" && !isAssaultConsolidation) {
         const hoveredUnit = hoveredUnitId ? this.state.units[hoveredUnitId] : undefined;
         if (
           !hoveredUnit ||
@@ -558,12 +577,20 @@ export class PixiBoardRenderer {
     }
     const stagedCasualtyUnits = new Set<string>();
     const stagedMeleeRemovalDelays = new Map<string, number[]>();
+    const sweptLoserIds = new Set<string>();
     let serializedDelay = 0;
     let modelMoveTailSec = this.modelMoveTailSec();
     let chargeReactionUnitId: string | null = null;
     let chargeReactionTowardUnitId: string | null = null;
 
     for (const event of events) {
+      if (
+        event.type === "AssaultSubphaseChanged" &&
+        event.fromSubphase === "charge" &&
+        event.toSubphase === "defender_reaction"
+      ) {
+        serializedDelay = Math.max(serializedDelay, modelMoveTailSec) + ASSAULT_PHASE_GAP_SEC;
+      }
       if (event.type === "UnitMoved") {
         const isChargeReactionMove = chargeReactionUnitId !== null && event.unitId === chargeReactionUnitId;
         const startDelay =
@@ -594,6 +621,13 @@ export class PixiBoardRenderer {
           chargeReactionUnitId = null;
           chargeReactionTowardUnitId = null;
         }
+      }
+      if (
+        event.type === "AssaultSubphaseChanged" &&
+        event.fromSubphase === "defender_reaction" &&
+        event.toSubphase === "fight"
+      ) {
+        serializedDelay = Math.max(serializedDelay, modelMoveTailSec) + ASSAULT_PHASE_GAP_SEC;
       }
       if (event.type === "PileInMoved") {
         const startDelay = Math.max(modelMoveTailSec, serializedDelay);
@@ -655,6 +689,9 @@ export class PixiBoardRenderer {
         const startDelay = Math.max(modelMoveTailSec, serializedDelay) + ASSAULT_PHASE_GAP_SEC;
         modelMoveTailSec = this.queueSequentialModelMove(previousState, state, event.unitId, startDelay);
         serializedDelay = modelMoveTailSec + ASSAULT_PHASE_GAP_SEC;
+      }
+      if (event.type === "SweepingAdvanceResolved" && event.loserDestroyed) {
+        sweptLoserIds.add(event.loserId);
       }
       if (event.type === "MeleeRoundResolved") {
         const attackerBefore = previousState.units[event.attackerId];
@@ -904,6 +941,33 @@ export class PixiBoardRenderer {
           radiusPx: event.radius * PX_PER_INCH,
           t: TEMPLATE_ANIM_DURATION_SEC
         };
+      }
+    }
+    if (sweptLoserIds.size > 0) {
+      const sweepRemovalBaseDelay = Math.max(serializedDelay, this.overallFxTailSec()) + ASSAULT_PHASE_GAP_SEC;
+      for (const loserId of sweptLoserIds) {
+        const loserBefore = previousState.units[loserId];
+        if (!loserBefore || loserBefore.models.length === 0) {
+          continue;
+        }
+        const ownerColor = loserBefore.ownerId === "player-1" ? 0xdde6ff : 0xff8f8f;
+        for (let i = 0; i < loserBefore.models.length; i += 1) {
+          const model = loserBefore.models[i];
+          if (!model) {
+            continue;
+          }
+          const delay = sweepRemovalBaseDelay + i * PROJECTILE_DOT_STAGGER_SEC;
+          const previousDelay = this.pendingModelRemovalDelays.get(model.id) ?? 0;
+          this.pendingModelRemovalDelays.set(model.id, Math.max(previousDelay, delay));
+          this.deathFx.push({
+            x: model.pos.x * PX_PER_INCH,
+            y: model.pos.y * PX_PER_INCH,
+            duration: DYING_ANIM_DURATION_SEC,
+            t: DYING_ANIM_DURATION_SEC,
+            delay,
+            color: ownerColor
+          });
+        }
       }
     }
     this.draw();
@@ -1304,6 +1368,8 @@ export class PixiBoardRenderer {
         (this.state.phase === "assault" && unit.status.hasCharged);
       const lockedOutOfAssault = unit.status.locked && (this.state.phase === "movement" || this.state.phase === "shooting");
       const sprintLockedOutOfCharge = this.state.phase === "assault" && unit.status.hasRun;
+      const nonEngagedInFightSubphase =
+        this.state.phase === "assault" && this.assaultSubphase() === "fight" && !unit.status.locked;
 
       let centerTargetX = 0;
       let centerTargetY = 0;
@@ -1361,6 +1427,10 @@ export class PixiBoardRenderer {
         if (sprintLockedOutOfCharge) {
           dimColor = 0x565c66;
           dimAlpha = 0.62;
+        }
+        if (nonEngagedInFightSubphase) {
+          dimColor = 0x555d68;
+          dimAlpha = 0.66;
         }
 
         visual.portrait.texture = this.modelPortraitTexture(unit, model.id);

@@ -21,6 +21,7 @@
 - `turnNumber: number`
 - `activePlayerId: PlayerId`
 - `phase: Phase`
+- `assaultSubphase: "charge" | "defender_reaction" | "fight" | null`
 - `step: Step`
 - `units: Record<UnitId, UnitState>`
 - `board: BoardState`
@@ -34,7 +35,7 @@
 - `woundsRemaining?: number` (for multi-wound units)
 - `modelsRemaining: number` (unit-level casualty approximation)
 - `models: ModelState[]` (M5.1: per-model positions + per-model remaining wounds for coherency and casualty allocation)
-- `status: { hasMoved, hasRun, hasShot, hasCharged, fallingBack, pinned, locked }`
+- `status: { hasMoved, hasRun, hasShot, firedRapidFire, hasCharged, hasFought, fallingBack, pinned, locked }`
 - `engagedWith?: UnitId[]` (later for combats)
 
 ### BoardState
@@ -53,19 +54,31 @@
 - `ResolveAdvance { unitId, to }` (must be resolved immediately; move up to rolled distance)
 - `DeclareShooting { attackerId, targetId, weaponGroupId? }`
 - `ResolveShooting { attackerId }`
+- `SetUnitShootingMode { unitId, mode: "default" | "sidearm" }` (current use: Tactical Squad bolter/pistol choice)
 - `DeclareCharge { chargerId, targetId }`
 - `ResolveCharge { chargerId }`
-- `ResolveMelee { combatId }` (later; can be simplified initially)
+- `ResolveMelee { attackerId }`
 - `EndStep {}` / `EndPhase {}`
 - Advance notes:
   - Declaring advance marks the unit as having acted in shooting (`hasShot = true`).
   - Units that advanced (`hasRun = true`) cannot declare charges in the same turn's assault phase.
+- Rapid Fire notes:
+  - `<=12"`: 2 shots.
+  - `>12"` and `<=24"`: 1 shot only if model did not move.
+  - Units that fired any rapid fire weapon this turn cannot declare charge in assault.
 
 Prefer fewer actions early; keep a clean phase machine.
+
+Assault phase machine:
+- Entering assault phase sets subphase to `charge`.
+- `EndPhase` during `charge` does **not** advance to movement; it runs automated `defender_reaction` and then enters `fight`.
+- During `fight`, active player chooses `ResolveMelee` order.
+- `EndPhase` from `fight` is legal only after all active-player eligible fights are resolved.
 ---
 
 ## Events (examples)
 - `PhaseChanged`
+- `AssaultSubphaseChanged`
 - `UnitMoved`
 - `DistanceMeasured`
 - `DiceRolled`

@@ -6,6 +6,13 @@ const MOVEMENT_ANGLE_OFFSETS_DEGREES = [0, 20, -20, 40, -40];
 const MOVEMENT_STEP_FACTORS = [1, 0.8, 0.6, 0.4, 0.2];
 const CONSOLIDATION_STEP_FACTORS = [1, 0.8, 0.6, 0.4, 0.2, 0];
 
+function assaultSubphase(state: GameState): "charge" | "defender_reaction" | "fight" {
+  if (state.phase !== "assault") {
+    return "charge";
+  }
+  return state.assaultSubphase ?? "fight";
+}
+
 export interface AiDecision {
   action: Action;
   reason: string;
@@ -263,14 +270,22 @@ export function chooseAiAction(state: GameState, playerId: string): AiDecision |
     return chooseShootingDeclareAction(state, playerId) ?? chooseEndPhase(state);
   }
 
-  if (state.pendingCharge) {
-    const pendingCharger = state.units[state.pendingCharge.chargerId];
-    if (pendingCharger?.ownerId === playerId) {
-      const resolve: Action = { type: "ResolveCharge", chargerId: state.pendingCharge.chargerId };
-      if (isActionLegal(state, resolve).ok) {
-        return { action: resolve, reason: `${pendingCharger.name} resolves charge move.` };
+  const assaultStep = assaultSubphase(state);
+  if (assaultStep === "charge") {
+    if (state.pendingCharge) {
+      const pendingCharger = state.units[state.pendingCharge.chargerId];
+      if (pendingCharger?.ownerId === playerId) {
+        const resolve: Action = { type: "ResolveCharge", chargerId: state.pendingCharge.chargerId };
+        if (isActionLegal(state, resolve).ok) {
+          return { action: resolve, reason: `${pendingCharger.name} resolves charge move.` };
+        }
       }
     }
+    return chooseAssaultDeclareAction(state, playerId) ?? chooseEndPhase(state);
+  }
+
+  if (assaultStep === "defender_reaction") {
+    return chooseEndPhase(state);
   }
 
   if (state.pendingMelee) {
@@ -293,5 +308,5 @@ export function chooseAiAction(state: GameState, playerId: string): AiDecision |
     }
   }
 
-  return chooseAssaultDeclareAction(state, playerId) ?? chooseEndPhase(state);
+  return chooseEndPhase(state);
 }

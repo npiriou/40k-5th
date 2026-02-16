@@ -2,12 +2,15 @@ import type { Point } from "@aobr/shared";
 
 export type Phase = "movement" | "shooting" | "assault";
 export type Step = "main";
+export type AssaultSubphase = "charge" | "defender_reaction" | "fight";
+export type UnitShootingMode = "default" | "sidearm";
 
 export interface WeaponProfile {
   id: string;
   range: number;
   strength: number;
   ap: number;
+  isPistol?: boolean;
   type: "assault" | "rapid_fire" | "heavy";
   shots: number;
   template?:
@@ -74,11 +77,13 @@ export interface UnitState {
     rear: number;
   };
   weapon: WeaponProfile;
+  shootingMode: UnitShootingMode;
   engagedWith: string[];
   status: {
     hasMoved: boolean;
     hasRun: boolean;
     hasShot: boolean;
+    firedRapidFire: boolean;
     hasCharged: boolean;
     hasFought: boolean;
     fallingBack: boolean;
@@ -93,6 +98,7 @@ export interface GameState {
   turnNumber: number;
   activePlayerId: string;
   phase: Phase;
+  assaultSubphase: AssaultSubphase | null;
   step: Step;
   selectedUnitId: string | null;
   units: Record<string, UnitState>;
@@ -178,6 +184,11 @@ export type Action =
       attackerId: string;
     }
   | {
+      type: "SetUnitShootingMode";
+      unitId: string;
+      mode: UnitShootingMode;
+    }
+  | {
       type: "DeclareCharge";
       chargerId: string;
       targetId: string;
@@ -230,6 +241,11 @@ export type Event =
       maxDistance: number;
     }
   | {
+      type: "UnitShootingModeSet";
+      unitId: string;
+      mode: UnitShootingMode;
+    }
+  | {
       type: "PileInMoved";
       unitId: string;
       towardUnitId: string;
@@ -237,6 +253,11 @@ export type Event =
       to: Point;
       movedDistance: number;
       maxDistance: number;
+    }
+  | {
+      type: "AssaultSubphaseChanged";
+      fromSubphase: AssaultSubphase;
+      toSubphase: AssaultSubphase;
     }
   | {
       type: "PhaseChanged";
