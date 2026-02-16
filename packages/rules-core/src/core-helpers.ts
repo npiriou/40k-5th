@@ -19,6 +19,7 @@ export function activeModels(unit: UnitState): ModelState[] {
 export function cloneState(state: GameState): GameState {
   return {
     ...state,
+    phaseStartModelsRemaining: { ...state.phaseStartModelsRemaining },
     units: Object.fromEntries(
       Object.entries(state.units).map(([id, unit]) => [
         id,

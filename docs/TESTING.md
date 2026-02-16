@@ -12,9 +12,18 @@
 - Action legality
 - Phase machine transitions
 - Shooting probability sanity checks
+- Advance roll + immediate move path (`DeclareAdvance` -> `ResolveAdvance`)
 - Template/blast resolution sanity checks (including deterministic scatter)
 - Morale outcomes on known dice
+- End-phase morale trigger after aggregated 25% casualties in a non-assault phase
+- Close-combat morale modifier (`Leadership - combat margin`)
 - Determinism replay tests
+
+### 1b) Unit tests (vitest) - ai
+- chosen action must be legal for current state
+- pending action resolution precedence (resolve before redeclare)
+- deterministic selection for identical states
+- fallback to `EndPhase` when no productive legal action exists
 
 ### 2) Property-ish tests (optional)
 - Run N random action sequences with fixed seed and assert:

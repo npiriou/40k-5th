@@ -19,6 +19,7 @@
 ### M2: Shooting playable
 - status: done
 - Weapon definitions + range checks
+- Advance option in shooting phase (roll `1d6`, immediate move, no charge in following assault)
 - Simplified LoS + blocking terrain
 - Cover (area terrain) as a first implementation
 - Hit/wound/save pipeline + casualty application
@@ -47,8 +48,13 @@
 - basic shooting animations and delays
 
 ### M6: AI 
-- simple target priority + move toward objectives
+- status: done
+- player can chose to play alone or vs AI
 - run in Web Worker
+- just capable to play the game for now, dont need to be very smart
+- dont cheat
+- deterministic, legal-action policy in `packages/ai`
+- web app dispatches AI-selected actions through the same rules-core pipeline as player input
 
 ### M7: Start/end game
 - status: done

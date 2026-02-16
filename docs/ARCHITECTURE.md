@@ -3,6 +3,7 @@
 ## High-level overview
 The system is split into:
 - **rules-core**: deterministic headless simulation engine
+- **ai**: deterministic one-step policy for computer-controlled turns
 - **renderer-pixi**: visualizes the board and interactions (pan/zoom, selection, overlays)
 - **web app**: React UI and orchestration (panels, logs, user input)
 
@@ -21,6 +22,18 @@ Renderer consumes `GameState` for drawing and emits user intents which the app t
 4. rules-core returns `{ nextState, events }`.
 5. App updates store and pushes events to the event panel.
 6. Renderer re-renders from `nextState`.
+
+Shooting-phase advance flow:
+1. App dispatches `DeclareAdvance { unitId }`.
+2. rules-core rolls deterministic `1d6`, marks unit as advanced/shot, and stores `pendingAdvance`.
+3. App immediately dispatches `ResolveAdvance { unitId, to }` from board click.
+4. rules-core applies the move capped by the rolled distance and emits movement events.
+
+AI turn flow (M6):
+1. App posts `{ state, aiPlayerId }` to a Web Worker.
+2. Worker calls `chooseAiAction(state, aiPlayerId)` from `packages/ai`.
+3. Worker returns one proposed action.
+4. App dispatches that action through `applyAction` just like user input.
 
 ---
 
@@ -50,6 +63,11 @@ Replaying must produce identical events and state checksums.
 - zod schemas for validation
 - loader functions to produce runtime “catalogs” (units/weapons/rules)
 
+### packages/ai
+- deterministic one-action planner for AI-controlled turns
+- validates candidate actions with rules-core legality checks
+- contains no renderer/web imports
+
 ### packages/renderer-pixi
 - Pixi Application & stage
 - pixi-viewport for camera
@@ -68,6 +86,7 @@ Replaying must produce identical events and state checksums.
 
 ## Dependency rules
 - rules-core must not import from any other package except `shared`.
+- ai package may import rules-core, but rules-core must remain AI-agnostic.
 - renderer-pixi must not import React.
 - web app may import everything.
 

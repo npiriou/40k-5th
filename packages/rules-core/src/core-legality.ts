@@ -75,6 +75,50 @@ function validateNoOverlapAndEnemyGap(
 }
 
 export function isActionLegal(state: GameState, action: Action): ActionLegalResult {
+  if (state.pendingAdvance) {
+    if (action.type === "ResolveAdvance") {
+      const pending = state.pendingAdvance;
+      if (state.phase !== "shooting") {
+        return { ok: false, reason: "ResolveAdvance is only legal during shooting phase." };
+      }
+      if (pending.unitId !== action.unitId) {
+        return { ok: false, reason: "ResolveAdvance unit does not match pending advance." };
+      }
+      const unit = state.units[action.unitId];
+      if (!unit) {
+        return { ok: false, reason: "Unit does not exist." };
+      }
+      if (unit.ownerId !== state.activePlayerId) {
+        return { ok: false, reason: "Unit is not controlled by the active player." };
+      }
+      if (unit.modelsRemaining <= 0) {
+        return { ok: false, reason: "Unit has no remaining models." };
+      }
+      if (!isFinitePoint(action.to)) {
+        return { ok: false, reason: "Destination is not finite." };
+      }
+      if (action.to.x < 0 || action.to.y < 0 || action.to.x > state.board.width || action.to.y > state.board.height) {
+        return { ok: false, reason: "Destination is outside board bounds." };
+      }
+      const clampedTo = clampMoveDistance(unit.pos, action.to, pending.maxDistance);
+      const overlapAndGapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, clampedTo, true);
+      if (!overlapAndGapCheck.ok) {
+        return overlapAndGapCheck;
+      }
+      return { ok: true };
+    }
+    if (action.type === "SelectUnit") {
+      if (!state.units[action.unitId]) {
+        return { ok: false, reason: "Unit does not exist." };
+      }
+      if (action.unitId !== state.pendingAdvance.unitId) {
+        return { ok: false, reason: "Advance move must be resolved immediately." };
+      }
+      return { ok: true };
+    }
+    return { ok: false, reason: "Advance move must be resolved immediately." };
+  }
+
   if (action.type === "SelectUnit") {
     return state.units[action.unitId] ? { ok: true } : { ok: false, reason: "Unit does not exist." };
   }
@@ -193,9 +237,15 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     return { ok: true };
   }
 
+  if (action.type === "ResolveAdvance") {
+    return { ok: false, reason: "No pending advance declaration." };
+  }
+
   const actorId =
     action.type === "MoveUnit"
       ? action.unitId
+      : action.type === "DeclareAdvance"
+        ? action.unitId
       : action.type === "DeclareShooting"
         ? action.attackerId
         : action.chargerId;
@@ -245,6 +295,34 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     return { ok: true };
   }
 
+  if (action.type === "DeclareAdvance") {
+    if (state.phase !== "shooting") {
+      return { ok: false, reason: "DeclareAdvance is only legal during shooting phase." };
+    }
+
+    if (state.pendingShooting) {
+      return { ok: false, reason: "Resolve pending shooting before advancing." };
+    }
+
+    if (actor.status.hasShot) {
+      return { ok: false, reason: "Unit already acted in shooting phase." };
+    }
+
+    if (actor.status.hasRun) {
+      return { ok: false, reason: "Unit has already advanced this turn." };
+    }
+
+    if (actor.status.fallingBack) {
+      return { ok: false, reason: "Falling back units cannot advance." };
+    }
+
+    if (actor.status.locked) {
+      return { ok: false, reason: "Locked units cannot advance." };
+    }
+
+    return { ok: true };
+  }
+
   if (action.type === "DeclareShooting") {
     if (state.phase !== "shooting") {
       return { ok: false, reason: "DeclareShooting is only legal during shooting phase." };
@@ -260,6 +338,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
 
     if (actor.status.locked) {
       return { ok: false, reason: "Locked units cannot shoot." };
+    }
+    if (actor.status.hasRun) {
+      return { ok: false, reason: "Units that advanced cannot shoot this phase." };
     }
 
     const target = state.units[action.targetId];
@@ -315,6 +396,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
 
   if (actor.status.locked) {
     return { ok: false, reason: "Locked units cannot declare new charges." };
+  }
+  if (actor.status.hasRun) {
+    return { ok: false, reason: "Units that advanced cannot charge this assault phase." };
   }
 
   const target = state.units[action.targetId];

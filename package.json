@@ -4,6 +4,6 @@
   "version": "0.1.0",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
-    "test": "pnpm --filter @aobr/rules-core test"
+    "test": "pnpm --filter @aobr/rules-core test && pnpm --filter @aobr/ai test"
   }
 }

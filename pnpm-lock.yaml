@@ -10,6 +10,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@aobr/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
       '@aobr/renderer-pixi':
         specifier: workspace:*
         version: link:../../packages/renderer-pixi
@@ -38,6 +41,19 @@ importers:
       vite:
         specifier: ^5.4.14
         version: 5.4.21
+
+  packages/ai:
+    dependencies:
+      '@aobr/rules-core':
+        specifier: workspace:*
+        version: link:../rules-core
+    devDependencies:
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9
 
   packages/renderer-pixi:
     dependencies:

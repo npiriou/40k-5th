@@ -49,16 +49,19 @@
 ## Actions (v0 set)
 - `SelectUnit { unitId }` (UI convenience; may not affect core)
 - `MoveUnit { unitId, to }`
-- `RunUnit { unitId }`
+- `DeclareAdvance { unitId }` (shooting phase only; rolls `1d6` and commits to advance)
+- `ResolveAdvance { unitId, to }` (must be resolved immediately; move up to rolled distance)
 - `DeclareShooting { attackerId, targetId, weaponGroupId? }`
 - `ResolveShooting { attackerId }`
 - `DeclareCharge { chargerId, targetId }`
 - `ResolveCharge { chargerId }`
 - `ResolveMelee { combatId }` (later; can be simplified initially)
 - `EndStep {}` / `EndPhase {}`
+- Advance notes:
+  - Declaring advance marks the unit as having acted in shooting (`hasShot = true`).
+  - Units that advanced (`hasRun = true`) cannot declare charges in the same turn's assault phase.
 
-Prefer fewer actions early; keep a clean “phase machine”.
-
+Prefer fewer actions early; keep a clean phase machine.
 ---
 
 ## Events (examples)
@@ -75,6 +78,7 @@ Prefer fewer actions early; keep a clean “phase machine”.
 - `MoraleTested`
 - `FallbackMoved`
 - `ChargeDeclared`, `ChargeResolved`
+- `MeleeInitiativeStepResolved` (per-initiative melee detail)
 - `MeleeRoundResolved`
 - `ModelCasualtiesAllocated`
 - `CoherencyChecked`
@@ -97,7 +101,20 @@ Events must contain enough data to render an audit trail:
 5. Produce outcomes events.
 6. Apply casualties at unit-level:
    - reduce `modelsRemaining`, clamp at 0
-7. Trigger morale checks if configured (simplify early; refine later).
+7. Record casualties for phase-end morale evaluation.
+
+---
+
+## Morale triggers (implemented)
+- 25% casualties in one phase:
+  - tracked from phase start (`phaseStartModelsRemaining`) and evaluated on `EndPhase`
+  - applies to non-assault phases
+  - close-combat losses are excluded
+- Losing close combat:
+  - resolved immediately after `CombatResolved` in assault
+  - loser tests with `Leadership - combat margin` (minimum 2)
+- Tank shock:
+  - deferred for now (no tanks in current playable scope)
 
 ---
 
@@ -152,3 +169,4 @@ Later, migrate to:
 Keep your state versioned:
 - `stateVersion: 1`
 so migrations are possible.
+

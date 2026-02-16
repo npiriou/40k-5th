@@ -32,7 +32,7 @@ Key goals:
 /rules-data # Data files + zod schemas + loaders
 /renderer-pixi # Pixi renderer (viewport, layers, interaction)
 /shared # Geometry, ids, shared utilities
-/ai # (later) AI logic + worker entrypoint
+/ai # AI policy package used by the web worker
 /docs # Architecture and implementation docs
 /tests
 /e2e # Playwright tests
@@ -138,7 +138,7 @@ M3: Morale (fallback/regroup)
 
 M4: Assault (charge + melee + consolidation)
 
-M5+: Fidelity improvements (per-model positions, allocation, templates), AI, expansions
+M5+: Fidelity improvements (per-model positions, allocation, templates), expansions
 
 See docs/ROADMAP.md for details.
 

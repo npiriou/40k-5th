@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@aobr/ai": "workspace:*",
     "@aobr/renderer-pixi": "workspace:*",
     "@aobr/rules-core": "workspace:*",
     "react": "^18.3.1",

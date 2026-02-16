@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PixiBoardRenderer } from "@aobr/renderer-pixi";
-import { applyAction, createInitialState, createRng, type Action, type ActionResult, type Event, type GameState } from "@aobr/rules-core";
+import { applyAction, createInitialState, createRng, isActionLegal, type Action, type ActionResult, type Event, type GameState } from "@aobr/rules-core";
+import type { AiWorkerDecision, AiWorkerRequest, AiWorkerResponse } from "./ai-worker-types";
 
 const MAX_MOVE_DISTANCE_INCHES = 6;
 const SHOOTING_RESOLVE_DELAY_MS = 360;
@@ -11,6 +12,12 @@ const ASSAULT_PHASE_GAP_MS = 500;
 const ASSAULT_INIT_GAP_MS = 500;
 const MODEL_MOVE_DURATION_MS = 150;
 const DEPLOYMENT_PADDING = 1.2;
+const AI_PHASE_CHANGE_DELAY_MS = 2000;
+const AI_SHOOTING_ANIMATION_WAIT_MS = 900;
+const AI_MELEE_ANIMATION_WAIT_MS = 1600;
+const AI_CHARGE_FAIL_ANIMATION_WAIT_MS = 500;
+const AI_MIN_MOVE_ANIMATION_WAIT_MS = 450;
+const AI_ASSAULT_RESOLVE_BUFFER_MS = 350;
 
 function clampDestination(from: { x: number; y: number }, to: { x: number; y: number }, maxDistance: number): { x: number; y: number } {
   const dx = to.x - from.x;
@@ -43,6 +50,7 @@ function factionLabel(ownerId: string | null | undefined): string {
 
 type SceneMode = "start" | "deploy" | "battle" | "end";
 type DeploymentMode = "auto" | "p1p2";
+type OpponentMode = "human" | "ai";
 type UnitPanelEquipment = {
   id: string;
   name: string;
@@ -55,6 +63,11 @@ type UnitPanelCodex = {
   portraitSrc: string;
   specialRules: string[];
   equipment: UnitPanelEquipment[];
+};
+
+type PortraitSpec = {
+  portraitLabel: string;
+  portraitSrc: string;
 };
 
 function moveUnitTo(state: GameState, unitId: string, to: { x: number; y: number }): GameState {
@@ -215,11 +228,59 @@ function fallbackEquipmentFromUnit(unit: GameState["units"][string]): UnitPanelE
   return list;
 }
 
+function portraitForModel(unit: GameState["units"][string], modelId: string | null): PortraitSpec | null {
+  if (!modelId) {
+    return null;
+  }
+  const model = unit.models.find((candidate) => candidate.id === modelId);
+  if (!model) {
+    return null;
+  }
+  if (unit.unitDefId === "sm_tactical_squad_aobr") {
+    if (model.role === "sergeant") {
+      return {
+        portraitLabel: "Tactical Sergeant",
+        portraitSrc: "/portraits/space-marines/sm_tactical_sergeant_aobr.webp"
+      };
+    }
+    if (model.rangedWeapon?.id === "w_flamer") {
+      return {
+        portraitLabel: "Tactical Flamer",
+        portraitSrc: "/portraits/space-marines/sm_tactical_flamer_aobr.webp"
+      };
+    }
+    if (model.rangedWeapon?.id === "w_missile_launcher_frag" || model.rangedWeapon?.id === "w_missile_launcher_krak") {
+      return {
+        portraitLabel: "Tactical Missile Marine",
+        portraitSrc: "/portraits/space-marines/sm_tactical_missile_launcher_aobr.webp"
+      };
+    }
+  }
+  if (unit.unitDefId === "sm_terminator_squad_aobr" && model.role === "sergeant") {
+    return {
+      portraitLabel: "Terminator Sergeant",
+      portraitSrc: "/portraits/space-marines/sm_terminator_sergeant_aobr.webp"
+    };
+  }
+  if (unit.unitDefId === "ork_boyz_mob_aobr" && model.rangedWeapon?.id === "w_big_shoota") {
+    return {
+      portraitLabel: "Ork Boy (Big Shoota)",
+      portraitSrc: "/portraits/orks/ork_boy_big_shoota_aobr.webp"
+    };
+  }
+  return null;
+}
+
 export function App() {
   const [state, setState] = useState<GameState>(() => createInitialState(42));
   const [mode, setMode] = useState<SceneMode>("start");
   const [humanPlayerId, setHumanPlayerId] = useState<"player-1" | "player-2">("player-1");
   const [selectedFaction, setSelectedFaction] = useState<"space_marines" | "orks">("space_marines");
+  const [opponentMode, setOpponentMode] = useState<OpponentMode>("human");
+  const [aiPlayerId, setAiPlayerId] = useState<"player-1" | "player-2" | null>(null);
+  const [aiThinking, setAiThinking] = useState(false);
+  const [aiStatus, setAiStatus] = useState<string>("");
+  const [aiScheduleTick, setAiScheduleTick] = useState(0);
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>("auto");
   const [deploymentQueue, setDeploymentQueue] = useState<string[]>([]);
   const [deploymentIndex, setDeploymentIndex] = useState(0);
@@ -241,6 +302,7 @@ export function App() {
   } | null>(null);
   const [hoveredUnit, setHoveredUnit] = useState<{ unitId: string; screenX: number; screenY: number } | null>(null);
   const [hoveredEquipmentId, setHoveredEquipmentId] = useState<string | null>(null);
+  const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [assaultRecap, setAssaultRecap] = useState<{
     attackerId: string;
     defenderId: string;
@@ -269,6 +331,12 @@ export function App() {
   const moveResolveTimerRef = useRef<number | null>(null);
   const chargeResolveTimerRef = useRef<number | null>(null);
   const meleeResolveTimerRef = useRef<number | null>(null);
+  const aiWorkerRef = useRef<Worker | null>(null);
+  const aiRequestIdRef = useRef(0);
+  const aiBusyRef = useRef(false);
+  const aiPlayerIdRef = useRef<"player-1" | "player-2" | null>(aiPlayerId);
+  const aiNextActionAtRef = useRef(0);
+  const aiCooldownTimerRef = useRef<number | null>(null);
   const selectedUnitIdRef = useRef<string | null>(state.selectedUnitId);
   const phaseRef = useRef<GameState["phase"]>(state.phase);
   const stateRef = useRef<GameState>(state);
@@ -314,6 +382,26 @@ export function App() {
       .join(", ");
   };
 
+  const isAiActiveTurn = (
+    localState: GameState = stateRef.current,
+    localMode: SceneMode = modeRef.current,
+    localAiPlayerId: "player-1" | "player-2" | null = aiPlayerIdRef.current
+  ): boolean => {
+    if (localMode !== "battle" || localAiPlayerId === null) {
+      return false;
+    }
+
+    const pendingConsolidation = localState.pendingConsolidation;
+    if (pendingConsolidation) {
+      const consolidatingUnit = localState.units[pendingConsolidation.unitId];
+      if (consolidatingUnit && consolidatingUnit.modelsRemaining > 0) {
+        return consolidatingUnit.ownerId === localAiPlayerId;
+      }
+    }
+
+    return localState.activePlayerId === localAiPlayerId;
+  };
+
   const clearTopStepTimers = (): void => {
     for (const timer of topStepTimersRef.current) {
       window.clearTimeout(timer);
@@ -347,6 +435,105 @@ export function App() {
       }
     }
     return moved;
+  };
+
+  const armAiCooldownWake = (): void => {
+    if (aiCooldownTimerRef.current !== null) {
+      window.clearTimeout(aiCooldownTimerRef.current);
+      aiCooldownTimerRef.current = null;
+    }
+    const remainingMs = aiNextActionAtRef.current - Date.now();
+    if (remainingMs <= 0) {
+      return;
+    }
+    aiCooldownTimerRef.current = window.setTimeout(() => {
+      aiCooldownTimerRef.current = null;
+      setAiScheduleTick((tick) => tick + 1);
+    }, remainingMs);
+  };
+
+  const assaultResolutionTimelineMs = (beforeState: GameState, result: ActionResult): number => {
+    const meleeRound = result.events.find(
+      (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
+    );
+    if (!meleeRound) {
+      return 0;
+    }
+
+    const attackerBefore = beforeState.units[meleeRound.attackerId];
+    const defenderBefore = beforeState.units[meleeRound.defenderId];
+    const initiativeThresholds =
+      attackerBefore && defenderBefore
+        ? Array.from(
+            new Set<number>([
+              ...attackerBefore.models.map((model) => model.initiative ?? attackerBefore.initiative),
+              ...defenderBefore.models.map((model) => model.initiative ?? defenderBefore.initiative)
+            ])
+          ).sort((a, b) => b - a)
+        : [];
+
+    let cursorMs = 0;
+    if (initiativeThresholds.length > 0) {
+      cursorMs += Math.max(0, (initiativeThresholds.length - 1) * ASSAULT_INIT_GAP_MS);
+    }
+
+    cursorMs += ASSAULT_PHASE_GAP_MS;
+
+    const hasMorale = result.events.some((event) => event.type === "MoraleTested");
+    if (hasMorale) {
+      cursorMs += ASSAULT_PHASE_GAP_MS;
+    }
+    cursorMs += ASSAULT_PHASE_GAP_MS;
+
+    return cursorMs;
+  };
+
+  const aiPostActionDelayMs = (action: Action, beforeState: GameState, result: ActionResult): number => {
+    let delayMs = 0;
+
+    if (action.type === "EndPhase" || result.events.some((event) => event.type === "PhaseChanged")) {
+      delayMs = Math.max(delayMs, AI_PHASE_CHANGE_DELAY_MS);
+    }
+
+    if (action.type === "MoveUnit" || action.type === "ConsolidateUnit") {
+      const movedModels = movedModelCount(beforeState.units[action.unitId], result.nextState.units[action.unitId]);
+      delayMs = Math.max(delayMs, Math.max(AI_MIN_MOVE_ANIMATION_WAIT_MS, movedModels * MODEL_MOVE_DURATION_MS));
+    }
+
+    if (action.type === "ResolveShooting") {
+      delayMs = Math.max(delayMs, AI_SHOOTING_ANIMATION_WAIT_MS);
+    }
+
+    if (action.type === "ResolveCharge") {
+      const chargeResolved = result.events.find(
+        (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
+      );
+      if (chargeResolved?.success) {
+        const attackerMovedModels = movedModelCount(
+          beforeState.units[chargeResolved.chargerId],
+          result.nextState.units[chargeResolved.chargerId]
+        );
+        const defenderMovedModels = movedModelCount(
+          beforeState.units[chargeResolved.targetId],
+          result.nextState.units[chargeResolved.targetId]
+        );
+        const chargeAnimationMs =
+          attackerMovedModels * MODEL_MOVE_DURATION_MS +
+          ASSAULT_PHASE_GAP_MS +
+          defenderMovedModels * MODEL_MOVE_DURATION_MS +
+          ASSAULT_PHASE_GAP_MS;
+        delayMs = Math.max(delayMs, chargeAnimationMs);
+      } else {
+        delayMs = Math.max(delayMs, AI_CHARGE_FAIL_ANIMATION_WAIT_MS);
+      }
+    }
+
+    if (action.type === "ResolveMelee") {
+      const timelineDelayMs = assaultResolutionTimelineMs(beforeState, result) + AI_ASSAULT_RESOLVE_BUFFER_MS;
+      delayMs = Math.max(delayMs, AI_MELEE_ANIMATION_WAIT_MS, timelineDelayMs);
+    }
+
+    return delayMs;
   };
 
   const scheduleAssaultResolutionSteps = (beforeState: GameState, result: ActionResult): void => {
@@ -448,13 +635,22 @@ export function App() {
     clearTopStepTimers();
     const baseState = createInitialState(42);
     const playerId = selectedFaction === "space_marines" ? "player-1" : "player-2";
+    const aiId = opponentMode === "ai" ? (playerId === "player-1" ? "player-2" : "player-1") : null;
     setHumanPlayerId(playerId);
+    setAiPlayerId(aiId);
     setWinnerOwnerId(null);
     setEvents([]);
     setLastEvents([]);
     setShootingRecap(null);
     setAssaultRecap(null);
-    if (deploymentMode === "auto") {
+    setAiStatus("");
+    aiNextActionAtRef.current = 0;
+    if (aiCooldownTimerRef.current !== null) {
+      window.clearTimeout(aiCooldownTimerRef.current);
+      aiCooldownTimerRef.current = null;
+    }
+    const shouldAutoDeploy = deploymentMode === "auto" || opponentMode === "ai";
+    if (shouldAutoDeploy) {
       const deployed = autoDeploy(baseState);
       stateRef.current = deployed;
       setState(deployed);
@@ -512,16 +708,33 @@ export function App() {
   }, [mode]);
 
   useEffect(() => {
+    aiPlayerIdRef.current = aiPlayerId;
+  }, [aiPlayerId]);
+
+  useEffect(() => {
     deploymentQueueRef.current = deploymentQueue;
   }, [deploymentQueue]);
 
   useEffect(() => {
     setHoveredEquipmentId(null);
+    setSelectedModelId(null);
   }, [state.selectedUnitId]);
 
   useEffect(() => {
     deploymentIndexRef.current = deploymentIndex;
   }, [deploymentIndex]);
+
+  useEffect(() => {
+    if (!isAiActiveTurn(state, mode, aiPlayerId)) {
+      setAiThinking(false);
+      aiBusyRef.current = false;
+      aiNextActionAtRef.current = 0;
+      if (aiCooldownTimerRef.current !== null) {
+        window.clearTimeout(aiCooldownTimerRef.current);
+        aiCooldownTimerRef.current = null;
+      }
+    }
+  }, [aiPlayerId, mode, state]);
 
   useEffect(() => {
     if (mode !== "battle") {
@@ -557,6 +770,14 @@ export function App() {
         window.clearTimeout(meleeResolveTimerRef.current);
         meleeResolveTimerRef.current = null;
       }
+      aiWorkerRef.current?.terminate();
+      aiWorkerRef.current = null;
+      aiBusyRef.current = false;
+      aiNextActionAtRef.current = 0;
+      if (aiCooldownTimerRef.current !== null) {
+        window.clearTimeout(aiCooldownTimerRef.current);
+        aiCooldownTimerRef.current = null;
+      }
       clearTopStepTimers();
     };
   }, []);
@@ -585,8 +806,9 @@ export function App() {
     }
   }, [state.phase]);
 
-  const dispatch = (action: Action): ActionResult => {
-    const result = applyAction(stateRef.current, action, rng);
+  const dispatch = (action: Action, source: "human" | "ai" = "human"): ActionResult => {
+    const beforeState = stateRef.current;
+    const result = applyAction(beforeState, action, rng);
     stateRef.current = result.nextState;
     setState(result.nextState);
     setLastEvents(result.events);
@@ -594,6 +816,9 @@ export function App() {
     const lines = result.events.map((event) => {
       if (event.type === "UnitMoved") {
         return `${event.type}: ${unitLabel(event.unitId, result.nextState)} -> (${event.to.x.toFixed(1)}, ${event.to.y.toFixed(1)})`;
+      }
+      if (event.type === "AdvanceDeclared") {
+        return `${event.type}: ${unitLabel(event.unitId, result.nextState)} rolled ${event.roll}"`;
       }
       if (event.type === "DistanceMeasured") {
         return `${event.type}: ${event.distance.toFixed(2)}"`;
@@ -651,6 +876,9 @@ export function App() {
       }
       if (event.type === "ConsolidationPending") {
         return `${event.type}: ${unitLabel(event.unitId, result.nextState)} up to ${event.maxDistance.toFixed(1)}"`;
+      }
+      if (event.type === "MeleeInitiativeStepResolved") {
+        return `${event.type}: I${event.initiative} ${unitLabel(event.attackerId, result.nextState)} dealt ${event.attackerUnsavedInflicted} to ${unitLabel(event.defenderId, result.nextState)}; ${unitLabel(event.defenderId, result.nextState)} dealt ${event.defenderUnsavedInflicted} to ${unitLabel(event.attackerId, result.nextState)}`;
       }
       if (event.type === "MeleeRoundResolved") {
         return `${event.type}: ${unitLabel(event.attackerId, result.nextState)} ${event.attackerUnsaved} / ${unitLabel(event.defenderId, result.nextState)} ${event.defenderUnsaved}`;
@@ -719,10 +947,18 @@ export function App() {
     }
 
     setEvents((prevEvents) => [...lines, ...prevEvents].slice(0, 10));
+
+    if (source === "ai") {
+      const delayMs = aiPostActionDelayMs(action, beforeState, result);
+      if (delayMs > 0) {
+        aiNextActionAtRef.current = Math.max(aiNextActionAtRef.current, Date.now() + delayMs);
+        armAiCooldownWake();
+      }
+    }
     return result;
   };
 
-  const queueResolveShooting = (attackerId: string): void => {
+  const queueResolveShooting = (attackerId: string, source: "human" | "ai" = "human"): void => {
     if (shootingResolveTimerRef.current !== null) {
       window.clearTimeout(shootingResolveTimerRef.current);
       shootingResolveTimerRef.current = null;
@@ -739,11 +975,11 @@ export function App() {
       if (!current.pendingShooting || current.pendingShooting.attackerId !== attackerId) {
         return;
       }
-      dispatch({ type: "ResolveShooting", attackerId });
+      dispatch({ type: "ResolveShooting", attackerId }, source);
     }, SHOOTING_RESOLVE_DELAY_MS);
   };
 
-  const queueMove = (unitId: string, to: { x: number; y: number }): void => {
+  const queueMove = (unitId: string, to: { x: number; y: number }, source: "human" | "ai" = "human"): void => {
     if (moveResolveTimerRef.current !== null) {
       window.clearTimeout(moveResolveTimerRef.current);
       moveResolveTimerRef.current = null;
@@ -761,11 +997,11 @@ export function App() {
       if (!unit || unit.ownerId !== current.activePlayerId || current.selectedUnitId !== unitId) {
         return;
       }
-      dispatch({ type: "MoveUnit", unitId, to });
+      dispatch({ type: "MoveUnit", unitId, to }, source);
     }, MOVE_RESOLVE_DELAY_MS);
   };
 
-  const queueResolveCharge = (chargerId: string): void => {
+  const queueResolveCharge = (chargerId: string, source: "human" | "ai" = "human"): void => {
     if (chargeResolveTimerRef.current !== null) {
       window.clearTimeout(chargeResolveTimerRef.current);
       chargeResolveTimerRef.current = null;
@@ -784,7 +1020,7 @@ export function App() {
         return;
       }
       const beforeChargeState = current;
-      const charge = dispatch({ type: "ResolveCharge", chargerId });
+      const charge = dispatch({ type: "ResolveCharge", chargerId }, source);
       const chargeResolved = charge.events.find(
         (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
       );
@@ -804,14 +1040,14 @@ export function App() {
         scheduleTopStep(attackerDurationMs + ASSAULT_PHASE_GAP_MS, "Assault: Defender reaction");
         const meleeDelayMs = attackerDurationMs + ASSAULT_PHASE_GAP_MS + defenderDurationMs + ASSAULT_PHASE_GAP_MS;
         scheduleTopStep(meleeDelayMs, "Assault: Initiative resolution");
-        queueResolveMelee(chargerId, Math.max(MELEE_RESOLVE_DELAY_MS, meleeDelayMs));
+        queueResolveMelee(chargerId, Math.max(MELEE_RESOLVE_DELAY_MS, meleeDelayMs), source);
       } else {
         setTopStepLabel("Assault: Charge failed");
       }
     }, CHARGE_RESOLVE_DELAY_MS);
   };
 
-  const queueResolveMelee = (attackerId: string, delayMs = MELEE_RESOLVE_DELAY_MS): void => {
+  const queueResolveMelee = (attackerId: string, delayMs = MELEE_RESOLVE_DELAY_MS, source: "human" | "ai" = "human"): void => {
     if (meleeResolveTimerRef.current !== null) {
       window.clearTimeout(meleeResolveTimerRef.current);
       meleeResolveTimerRef.current = null;
@@ -834,10 +1070,170 @@ export function App() {
         return;
       }
       const beforeMeleeState = current;
-      const result = dispatch({ type: "ResolveMelee", attackerId });
+      const result = dispatch({ type: "ResolveMelee", attackerId }, source);
       scheduleAssaultResolutionSteps(beforeMeleeState, result);
     }, delayMs);
   };
+
+  const applyAiDecision = (decision: AiWorkerDecision): void => {
+    setAiStatus(decision.reason);
+    const action = decision.action;
+
+    if (action.type === "MoveUnit") {
+      dispatch({ type: "SelectUnit", unitId: action.unitId }, "ai");
+      queueMove(action.unitId, action.to, "ai");
+      return;
+    }
+
+    if (action.type === "DeclareShooting") {
+      dispatch({ type: "SelectUnit", unitId: action.attackerId }, "ai");
+      const declared = dispatch(action, "ai");
+      if (declared.events.some((event) => event.type === "ActionRejected")) {
+        return;
+      }
+      queueResolveShooting(action.attackerId, "ai");
+      return;
+    }
+
+    if (action.type === "ResolveShooting") {
+      queueResolveShooting(action.attackerId, "ai");
+      return;
+    }
+
+    if (action.type === "DeclareCharge") {
+      dispatch({ type: "SelectUnit", unitId: action.chargerId }, "ai");
+      const declared = dispatch(action, "ai");
+      if (declared.events.some((event) => event.type === "ActionRejected")) {
+        return;
+      }
+      queueResolveCharge(action.chargerId, "ai");
+      return;
+    }
+
+    if (action.type === "ResolveCharge") {
+      queueResolveCharge(action.chargerId, "ai");
+      return;
+    }
+
+    if (action.type === "ResolveMelee") {
+      queueResolveMelee(action.attackerId, 220, "ai");
+      return;
+    }
+
+    if (action.type === "ConsolidateUnit") {
+      dispatch({ type: "SelectUnit", unitId: action.unitId }, "ai");
+      dispatch(action, "ai");
+      return;
+    }
+
+    dispatch(action, "ai");
+  };
+
+  useEffect(() => {
+    if (aiWorkerRef.current) {
+      return;
+    }
+    const worker = new Worker(new URL("./ai-worker.ts", import.meta.url), { type: "module" });
+    aiWorkerRef.current = worker;
+    return () => {
+      worker.terminate();
+      if (aiWorkerRef.current === worker) {
+        aiWorkerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const worker = aiWorkerRef.current;
+    if (!worker) {
+      return;
+    }
+
+    worker.onmessage = (event: MessageEvent<AiWorkerResponse>): void => {
+      const response = event.data;
+      if (!response || response.type !== "decision") {
+        return;
+      }
+      if (response.requestId !== aiRequestIdRef.current) {
+        return;
+      }
+
+      aiBusyRef.current = false;
+      setAiThinking(false);
+      if (response.error) {
+        setAiStatus(`AI error: ${response.error}`);
+        return;
+      }
+      if (!response.decision) {
+        setAiStatus("AI found no action.");
+        return;
+      }
+      applyAiDecision(response.decision);
+    };
+
+    worker.onerror = () => {
+      aiBusyRef.current = false;
+      setAiThinking(false);
+      setAiStatus("AI worker crashed.");
+    };
+
+    return () => {
+      worker.onmessage = null;
+      worker.onerror = null;
+    };
+  }, [applyAiDecision]);
+
+  useEffect(() => {
+    if (!isAiActiveTurn(state, mode, aiPlayerId)) {
+      return;
+    }
+    if (
+      shootingResolvePending ||
+      movementResolvePending ||
+      chargeResolvePending ||
+      meleeResolvePending
+    ) {
+      return;
+    }
+    if (aiBusyRef.current) {
+      return;
+    }
+    const cooldownRemainingMs = aiNextActionAtRef.current - Date.now();
+    if (cooldownRemainingMs > 0) {
+      setAiStatus("AI waiting for animations...");
+      armAiCooldownWake();
+      return;
+    }
+    if (aiCooldownTimerRef.current !== null) {
+      window.clearTimeout(aiCooldownTimerRef.current);
+      aiCooldownTimerRef.current = null;
+    }
+    const worker = aiWorkerRef.current;
+    if (!worker || !aiPlayerId) {
+      return;
+    }
+
+    const requestId = aiRequestIdRef.current + 1;
+    aiRequestIdRef.current = requestId;
+    aiBusyRef.current = true;
+    setAiThinking(true);
+    const request: AiWorkerRequest = {
+      type: "choose_action",
+      requestId,
+      playerId: aiPlayerId,
+      state
+    };
+    worker.postMessage(request);
+  }, [
+    aiPlayerId,
+    chargeResolvePending,
+    meleeResolvePending,
+    mode,
+    movementResolvePending,
+    shootingResolvePending,
+    state,
+    aiScheduleTick
+  ]);
 
   useEffect(() => {
     for (const event of lastEvents) {
@@ -845,15 +1241,22 @@ export function App() {
     }
   }, [lastEvents]);
 
-  const handleUnitClick = (unitId: string): void => {
+  const handleUnitClick = ({ unitId, modelId }: { unitId: string; modelId: string }): void => {
     if (modeRef.current !== "battle") {
       return;
     }
     const currentState = stateRef.current;
+    if (isAiActiveTurn(currentState, modeRef.current, aiPlayerIdRef.current)) {
+      return;
+    }
     const clickedUnit = currentState.units[unitId];
     if (!clickedUnit) {
       return;
     }
+    const selectClickedUnit = (): void => {
+      setSelectedModelId(modelId);
+      dispatch({ type: "SelectUnit", unitId });
+    };
 
     if (
       shootingResolveTimerRef.current !== null ||
@@ -868,24 +1271,24 @@ export function App() {
       if (currentState.phase === "assault") {
         const pendingConsolidation = currentState.pendingConsolidation;
         if (pendingConsolidation) {
-          dispatch({ type: "SelectUnit", unitId: clickedUnit.id });
+          selectClickedUnit();
           return;
         }
 
         const selectedId = currentState.selectedUnitId;
         if (!selectedId) {
-          dispatch({ type: "SelectUnit", unitId });
+          selectClickedUnit();
           return;
         }
 
         const selectedUnit = currentState.units[selectedId];
         if (!selectedUnit) {
-          dispatch({ type: "SelectUnit", unitId });
+          selectClickedUnit();
           return;
         }
 
         if (selectedUnit.ownerId !== currentState.activePlayerId || clickedUnit.ownerId === currentState.activePlayerId) {
-          dispatch({ type: "SelectUnit", unitId });
+          selectClickedUnit();
           return;
         }
 
@@ -904,7 +1307,7 @@ export function App() {
         return;
       }
 
-      dispatch({ type: "SelectUnit", unitId });
+      selectClickedUnit();
       return;
     }
 
@@ -912,20 +1315,28 @@ export function App() {
       return;
     }
 
+    const pendingAdvance = currentState.pendingAdvance;
+    if (pendingAdvance) {
+      if (pendingAdvance.unitId === unitId) {
+        selectClickedUnit();
+      }
+      return;
+    }
+
     const selectedId = currentState.selectedUnitId;
     if (!selectedId) {
-      dispatch({ type: "SelectUnit", unitId });
+      selectClickedUnit();
       return;
     }
 
     const selectedUnit = currentState.units[selectedId];
     if (!selectedUnit) {
-      dispatch({ type: "SelectUnit", unitId });
+      selectClickedUnit();
       return;
     }
 
     if (selectedUnit.ownerId === clickedUnit.ownerId) {
-      dispatch({ type: "SelectUnit", unitId });
+      selectClickedUnit();
       return;
     }
 
@@ -993,6 +1404,9 @@ export function App() {
           if (modeRef.current !== "battle") {
             return;
           }
+          if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdRef.current)) {
+            return;
+          }
           if (
             shootingResolveTimerRef.current !== null ||
             moveResolveTimerRef.current !== null ||
@@ -1016,6 +1430,20 @@ export function App() {
             return;
           }
 
+          if (phaseRef.current === "shooting") {
+            const pendingAdvance = stateRef.current.pendingAdvance;
+            if (!pendingAdvance || pendingAdvance.unitId !== selected) {
+              return;
+            }
+            const unit = stateRef.current.units[selected];
+            if (!unit) {
+              return;
+            }
+            const clamped = clampDestination(unit.pos, point, pendingAdvance.maxDistance);
+            dispatch({ type: "ResolveAdvance", unitId: selected, to: clamped });
+            return;
+          }
+
           if (phaseRef.current === "assault") {
             const pendingConsolidation = stateRef.current.pendingConsolidation;
             if (!pendingConsolidation || pendingConsolidation.unitId !== selected) {
@@ -1031,6 +1459,12 @@ export function App() {
         },
         onRightClick: () => {
           if (modeRef.current !== "battle") {
+            return;
+          }
+          if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdRef.current)) {
+            return;
+          }
+          if (stateRef.current.pendingAdvance) {
             return;
           }
           if (shootingResolveTimerRef.current !== null) {
@@ -1053,6 +1487,7 @@ export function App() {
             meleeResolveTimerRef.current = null;
             setMeleeResolvePending(false);
           }
+          setSelectedModelId(null);
           dispatch({ type: "ClearSelection" });
         },
         onUnitHover: ({ unitId, screenX, screenY }) => {
@@ -1082,6 +1517,7 @@ export function App() {
 
   const selectedUnit = state.selectedUnitId ? state.units[state.selectedUnitId] : null;
   const selectedUnitCodex = selectedUnit ? UNIT_PANEL_CODEX[selectedUnit.unitDefId] ?? null : null;
+  const selectedPortrait = selectedUnit ? portraitForModel(selectedUnit, selectedModelId) ?? selectedUnitCodex ?? null : null;
   const selectedInventory = selectedUnit ? selectedUnitCodex?.equipment ?? fallbackEquipmentFromUnit(selectedUnit) : [];
   const selectedSpecialRules = selectedUnitCodex?.specialRules ?? [];
   const hoveredEquipment = hoveredEquipmentId ? selectedInventory.find((item) => item.id === hoveredEquipmentId) ?? null : null;
@@ -1102,33 +1538,92 @@ export function App() {
           : "player-2";
   const activeFaction = factionLabel(themeOwnerId);
   const hudThemeClass = activeFaction === "Space Marines" ? "theme-marines" : activeFaction === "Orks" ? "theme-orks" : "";
-  const pendingLabel = shootingResolvePending
-    ? "Resolving shooting..."
-    : movementResolvePending
-      ? "Resolving movement..."
-      : chargeResolvePending
-        ? "Resolving charge..."
-        : meleeResolvePending
-          ? "Resolving melee..."
-          : null;
+  const aiTurn = isAiActiveTurn(state, mode, aiPlayerId);
+  const pendingLabel = state.pendingAdvance
+    ? `Advance pending: move ${unitLabel(state.pendingAdvance.unitId, state)} up to ${state.pendingAdvance.maxDistance}".`
+    : shootingResolvePending
+      ? "Resolving shooting..."
+      : movementResolvePending
+        ? "Resolving movement..."
+        : chargeResolvePending
+          ? "Resolving charge..."
+          : meleeResolvePending
+            ? "Resolving melee..."
+            : null;
+  const aiActivityLabel = aiTurn ? (aiThinking ? "AI thinking..." : aiStatus || "AI acting") : null;
   const selectedStatus = selectedUnit
     ? [
         selectedUnit.status.fallingBack ? "Falling Back" : null,
         selectedUnit.status.locked ? "Locked in Combat" : null,
         selectedUnit.status.pinned ? "Pinned" : null,
         selectedUnit.status.hasMoved ? "Moved" : null,
+        selectedUnit.status.hasRun ? "Advanced" : null,
         selectedUnit.status.hasShot ? "Shot" : null,
         selectedUnit.status.hasCharged ? "Charged" : null,
         selectedUnit.status.hasFought ? "Fought" : null
       ].filter((value): value is string => Boolean(value))
     : [];
+  const advancePendingForSelected =
+    selectedUnit && state.pendingAdvance && state.pendingAdvance.unitId === selectedUnit.id ? state.pendingAdvance : null;
+  const advanceDeclareLegal =
+    selectedUnit && mode === "battle" && state.phase === "shooting"
+      ? isActionLegal(state, { type: "DeclareAdvance", unitId: selectedUnit.id })
+      : { ok: false, reason: "Select a unit during shooting." };
+  const advanceActionDisabled =
+    mode !== "battle" ||
+    state.phase !== "shooting" ||
+    !selectedUnit ||
+    Boolean(pendingLabel) ||
+    aiTurn ||
+    !advanceDeclareLegal.ok ||
+    state.pendingAdvance !== null;
+  const advanceActionHint = advancePendingForSelected
+    ? `Advance rolled ${advancePendingForSelected.maxDistance}". Click the board to complete this move now.`
+    : advanceDeclareLegal.ok
+      ? "Roll 1D6 and immediately move that many inches instead of shooting."
+      : advanceDeclareLegal.reason ?? "Advance unavailable.";
+  const chargeActionDisabled =
+    mode !== "battle" ||
+    state.phase !== "assault" ||
+    !selectedUnit ||
+    selectedUnit.ownerId !== state.activePlayerId ||
+    selectedUnit.status.hasRun ||
+    selectedUnit.status.fallingBack ||
+    selectedUnit.status.locked ||
+    selectedUnit.status.hasCharged ||
+    Boolean(state.pendingCharge) ||
+    Boolean(state.pendingMelee) ||
+    Boolean(state.pendingConsolidation) ||
+    Boolean(pendingLabel) ||
+    aiTurn;
+  const chargeActionHint = !selectedUnit
+    ? "Select a unit first."
+    : selectedUnit.status.hasRun
+      ? "This unit advanced in shooting and cannot charge this assault phase."
+      : chargeActionDisabled
+        ? "Charge currently unavailable."
+        : "Select an enemy unit on the board to declare charge.";
+
+  const handleAdvanceClick = (): void => {
+    if (!selectedUnit || advanceActionDisabled) {
+      return;
+    }
+    dispatch({ type: "DeclareAdvance", unitId: selectedUnit.id });
+  };
+
+  const handleChargeClick = (): void => {
+    if (chargeActionDisabled) {
+      return;
+    }
+    setEvents((prevEvents) => [`Charge primed: click an enemy unit to declare target.`, ...prevEvents].slice(0, 10));
+  };
 
   return (
     <div className={`app-shell ${hudThemeClass}`}>
       <button
         className="phase-button floating-end-phase"
         onClick={() => dispatch({ type: "EndPhase" })}
-        disabled={mode !== "battle" || Boolean(pendingLabel)}
+        disabled={mode !== "battle" || Boolean(pendingLabel) || aiTurn || Boolean(state.pendingAdvance)}
       >
         End Phase
       </button>
@@ -1161,12 +1656,24 @@ export function App() {
               </select>
             </label>
             <label>
+              Opponent
+              <select value={opponentMode} onChange={(event) => setOpponentMode(event.target.value as OpponentMode)}>
+                <option value="human">Human (Play both sides)</option>
+                <option value="ai">AI (Web Worker)</option>
+              </select>
+            </label>
+            <label>
               Deployment
-              <select value={deploymentMode} onChange={(event) => setDeploymentMode(event.target.value as DeploymentMode)}>
+              <select
+                value={deploymentMode}
+                onChange={(event) => setDeploymentMode(event.target.value as DeploymentMode)}
+                disabled={opponentMode === "ai"}
+              >
                 <option value="auto">Auto</option>
                 <option value="p1p2">P1 then P2</option>
               </select>
             </label>
+            {opponentMode === "ai" ? <small>AI games currently use auto deployment.</small> : null}
             <button className="phase-button" onClick={startMatch}>
               Start Battle
             </button>
@@ -1188,6 +1695,14 @@ export function App() {
                 setDeployedUnitIds([]);
                 setDeploymentQueue([]);
                 setDeploymentIndex(0);
+                setAiPlayerId(null);
+                setAiThinking(false);
+                setAiStatus("");
+                aiNextActionAtRef.current = 0;
+                if (aiCooldownTimerRef.current !== null) {
+                  window.clearTimeout(aiCooldownTimerRef.current);
+                  aiCooldownTimerRef.current = null;
+                }
               }}
             >
               Back To Setup
@@ -1307,19 +1822,39 @@ export function App() {
           </section>
           <section className="hud-actions">
           <div className="hud-label">Actions</div>
-          <div className="hud-actions-empty" />
+          <div className="hud-actions-list">
+            {mode === "battle" && state.phase === "shooting" ? (
+              <>
+                <button type="button" className="phase-button hud-action-button" onClick={handleAdvanceClick} disabled={advanceActionDisabled}>
+                  {advancePendingForSelected ? `Advance: Move ${advancePendingForSelected.maxDistance}"` : 'Advance (1D6")'}
+                </button>
+                <div className="hud-actions-note">{advanceActionHint}</div>
+              </>
+            ) : null}
+            {mode === "battle" && state.phase === "assault" ? (
+              <>
+                <button type="button" className="phase-button hud-action-button" onClick={handleChargeClick} disabled={chargeActionDisabled}>
+                  Charge (Click Enemy)
+                </button>
+                <div className="hud-actions-note">{chargeActionHint}</div>
+              </>
+            ) : null}
+            {mode !== "battle" || (state.phase !== "shooting" && state.phase !== "assault") ? (
+              <div className="hud-actions-empty">No direct panel actions in this phase.</div>
+            ) : null}
+          </div>
           </section>
           <section className="hud-portrait-panel">
           <div className="portrait-slot portrait-slot-large">
-            {selectedUnitCodex?.portraitSrc ? (
+            {selectedPortrait?.portraitSrc ? (
               <img
                 className="unit-portrait-image"
-                src={selectedUnitCodex.portraitSrc}
-                alt={selectedUnitCodex.portraitLabel}
+                src={selectedPortrait.portraitSrc}
+                alt={selectedPortrait.portraitLabel}
                 loading="lazy"
               />
             ) : (
-              selectedUnitCodex?.portraitLabel ?? "No Unit"
+              selectedPortrait?.portraitLabel ?? "No Unit"
             )}
           </div>
           <div className="hud-selected">
@@ -1370,11 +1905,14 @@ export function App() {
           <div>Active: {mode === "battle" ? factionLabel(state.activePlayerId) : activeFaction}</div>
           <div>Phase: {mode === "battle" ? state.phase : mode}</div>
           <div>Step: {mode === "battle" ? state.step : "-"}</div>
+          <div>Controller: {aiTurn ? "AI" : "Human"}</div>
           <div>Unit: {selectedStatus.length > 0 ? selectedStatus.join(", ") : "Ready"}</div>
           {pendingLabel ? <div className="pending-label">{pendingLabel}</div> : null}
+          {aiActivityLabel ? <div className="pending-label">{aiActivityLabel}</div> : null}
           <p className="hint">
-            Left click unit to select. Movement: click board to move. Shooting: select attacker then enemy target. Assault:
-            select attacker then enemy to charge, then click engaged enemy to fight. Right click clears selection.
+            Left click unit to select. Movement: click board to move. Shooting: select attacker then enemy target, or use Advance and
+            immediately click board to move. Assault: select attacker then enemy to charge, then click engaged enemy to fight. Right
+            click clears selection.
           </p>
           </section>
           </>

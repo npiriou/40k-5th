@@ -28,7 +28,7 @@ const DEFAULT_MODEL_RADIUS_INCHES = 0.45;
 
 export interface RendererOptions {
   container: HTMLElement;
-  onUnitClick?: (unitId: string) => void;
+  onUnitClick?: (payload: { unitId: string; modelId: string }) => void;
   onWorldClick?: (point: { x: number; y: number }) => void;
   onRightClick?: () => void;
   onUnitHover?: (payload: { unitId: string | null; screenX: number; screenY: number }) => void;
@@ -173,7 +173,7 @@ export class PixiBoardRenderer {
   };
 
   private isRulerPhase(phase: GameState["phase"]): boolean {
-    return phase === "movement" || phase === "assault";
+    return phase === "movement" || phase === "assault" || (phase === "shooting" && this.state.pendingAdvance !== null);
   }
 
   private canShowRulerForSelected(unit: UnitState): boolean {
@@ -192,8 +192,11 @@ export class PixiBoardRenderer {
     if (this.state.phase === "movement") {
       return !unit.status.hasMoved && !unit.status.fallingBack && !unit.status.locked;
     }
+    if (this.state.phase === "shooting") {
+      return this.state.pendingAdvance?.unitId === unit.id;
+    }
     if (this.state.phase === "assault") {
-      return !unit.status.hasCharged && !unit.status.fallingBack && !unit.status.locked;
+      return !unit.status.hasCharged && !unit.status.hasRun && !unit.status.fallingBack && !unit.status.locked;
     }
     return false;
   }
@@ -280,8 +283,33 @@ export class PixiBoardRenderer {
       : "/portraits/orks/ork_boyz_mob_aobr.webp";
   }
 
-  private unitPortraitTexture(unit: UnitState): Sprite["texture"] {
-    const path = this.unitPortraitPath(unit);
+  private modelPortraitPath(unit: UnitState, modelId: string): string {
+    const model = unit.models.find((candidate) => candidate.id === modelId);
+    if (!model) {
+      return this.unitPortraitPath(unit);
+    }
+    if (unit.unitDefId === "sm_tactical_squad_aobr") {
+      if (model.role === "sergeant") {
+        return "/portraits/space-marines/sm_tactical_sergeant_aobr.webp";
+      }
+      if (model.rangedWeapon?.id === "w_flamer") {
+        return "/portraits/space-marines/sm_tactical_flamer_aobr.webp";
+      }
+      if (model.rangedWeapon?.id === "w_missile_launcher_frag" || model.rangedWeapon?.id === "w_missile_launcher_krak") {
+        return "/portraits/space-marines/sm_tactical_missile_launcher_aobr.webp";
+      }
+    }
+    if (unit.unitDefId === "sm_terminator_squad_aobr" && model.role === "sergeant") {
+      return "/portraits/space-marines/sm_terminator_sergeant_aobr.webp";
+    }
+    if (unit.unitDefId === "ork_boyz_mob_aobr" && model.rangedWeapon?.id === "w_big_shoota") {
+      return "/portraits/orks/ork_boy_big_shoota_aobr.webp";
+    }
+    return this.unitPortraitPath(unit);
+  }
+
+  private modelPortraitTexture(unit: UnitState, modelId: string): Sprite["texture"] {
+    const path = this.modelPortraitPath(unit, modelId);
     const cached = this.portraitTextureCache.get(path);
     if (cached) {
       return cached;
@@ -378,10 +406,10 @@ export class PixiBoardRenderer {
       }
 
       const world = this.viewport.toWorld(event.global);
-      const clickedUnitId = this.findUnitAtWorld(world);
+      const clickedModel = this.findModelAtWorld(world);
 
-      if (clickedUnitId && options.onUnitClick) {
-        options.onUnitClick(clickedUnitId);
+      if (clickedModel && options.onUnitClick) {
+        options.onUnitClick({ unitId: clickedModel.unitId, modelId: clickedModel.modelId });
         return;
       }
 
@@ -392,7 +420,8 @@ export class PixiBoardRenderer {
 
     this.viewport.on("pointermove", (event: FederatedPointerEvent) => {
       const world = this.viewport.toWorld(event.global);
-      const hoveredUnitId = this.findUnitAtWorld(world);
+      const hoveredModel = this.findModelAtWorld(world);
+      const hoveredUnitId = hoveredModel?.unitId ?? null;
       const canvasRect = (this.app.view as HTMLCanvasElement).getBoundingClientRect();
       this.hoveredUnitId = hoveredUnitId;
       options.onUnitHover?.({
@@ -424,6 +453,8 @@ export class PixiBoardRenderer {
 
       const isAssaultConsolidation =
         this.state.phase === "assault" && this.state.pendingConsolidation?.unitId === selectedUnit.id;
+      const isShootingAdvance =
+        this.state.phase === "shooting" && this.state.pendingAdvance?.unitId === selectedUnit.id;
       if (this.state.phase === "assault" && !isAssaultConsolidation) {
         const hoveredUnit = hoveredUnitId ? this.state.units[hoveredUnitId] : undefined;
         if (
@@ -471,7 +502,11 @@ export class PixiBoardRenderer {
       const rawDy = world.y - fromY;
       const rawDistPx = Math.hypot(rawDx, rawDy);
       const maxPreviewInches =
-        this.state.phase === "assault"
+        this.state.phase === "shooting"
+          ? isShootingAdvance
+            ? this.state.pendingAdvance?.maxDistance ?? MAX_MOVE_PREVIEW_INCHES
+            : MAX_MOVE_PREVIEW_INCHES
+          : this.state.phase === "assault"
           ? this.state.pendingConsolidation?.unitId === selectedUnit.id
             ? this.state.pendingConsolidation.maxDistance
             : MAX_CHARGE_PREVIEW_INCHES
@@ -487,7 +522,7 @@ export class PixiBoardRenderer {
       this.overlayGraphics.moveTo(fromX, fromY);
       this.overlayGraphics.lineTo(toX, toY);
 
-      if (this.state.phase === "movement" || isAssaultConsolidation) {
+      if (this.state.phase === "movement" || isAssaultConsolidation || isShootingAdvance) {
         this.drawUnitGhost(selectedUnit, toX - fromX, toY - fromY);
       }
 
@@ -1218,8 +1253,8 @@ export class PixiBoardRenderer {
     return best;
   }
 
-  private findUnitAtWorld(world: { x: number; y: number }): string | null {
-    let bestUnitId: string | null = null;
+  private findModelAtWorld(world: { x: number; y: number }): { unitId: string; modelId: string } | null {
+    let bestHit: { unitId: string; modelId: string } | null = null;
     let bestDistance = Number.POSITIVE_INFINITY;
     for (const unit of Object.values(this.state.units)) {
       if (!this.unitIsVisible(unit.id)) {
@@ -1232,11 +1267,11 @@ export class PixiBoardRenderer {
         const d = Math.hypot(world.x - x, world.y - y);
         if (d <= radiusPx && d < bestDistance) {
           bestDistance = d;
-          bestUnitId = unit.id;
+          bestHit = { unitId: unit.id, modelId: model.id };
         }
       }
     }
-    return bestUnitId;
+    return bestHit;
   }
 
   private draw(): void {
@@ -1268,6 +1303,7 @@ export class PixiBoardRenderer {
         (this.state.phase === "shooting" && unit.status.hasShot) ||
         (this.state.phase === "assault" && unit.status.hasCharged);
       const lockedOutOfAssault = unit.status.locked && (this.state.phase === "movement" || this.state.phase === "shooting");
+      const sprintLockedOutOfCharge = this.state.phase === "assault" && unit.status.hasRun;
 
       let centerTargetX = 0;
       let centerTargetY = 0;
@@ -1280,7 +1316,7 @@ export class PixiBoardRenderer {
         let visual = this.modelVisuals.get(model.id);
         if (!visual) {
           const root = new Container();
-          const portrait = Sprite.from(this.unitPortraitPath(unit));
+          const portrait = Sprite.from(this.modelPortraitPath(unit, model.id));
           portrait.anchor.set(0.5);
           const mask = new Graphics();
           const overlay = new Graphics();
@@ -1322,8 +1358,12 @@ export class PixiBoardRenderer {
           dimColor = 0x565c66;
           dimAlpha = 0.62;
         }
+        if (sprintLockedOutOfCharge) {
+          dimColor = 0x565c66;
+          dimAlpha = 0.62;
+        }
 
-        visual.portrait.texture = this.unitPortraitTexture(unit);
+        visual.portrait.texture = this.modelPortraitTexture(unit, model.id);
         visual.portrait.width = radiusPx * 2;
         visual.portrait.height = radiusPx * 2;
         visual.portrait.position.set(0, 0);

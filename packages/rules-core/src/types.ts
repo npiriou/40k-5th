@@ -114,6 +114,13 @@ export interface GameState {
         targetInCover: boolean;
       }
     | null;
+  pendingAdvance:
+    | {
+        unitId: string;
+        maxDistance: number;
+        roll: number;
+      }
+    | null;
   pendingCharge:
     | {
         chargerId: string;
@@ -132,6 +139,7 @@ export interface GameState {
         maxDistance: number;
       }
     | null;
+  phaseStartModelsRemaining: Record<string, number>;
   rngState: number;
 }
 
@@ -145,6 +153,15 @@ export type Action =
     }
   | {
       type: "MoveUnit";
+      unitId: string;
+      to: Point;
+    }
+  | {
+      type: "DeclareAdvance";
+      unitId: string;
+    }
+  | {
+      type: "ResolveAdvance";
       unitId: string;
       to: Point;
     }
@@ -205,6 +222,12 @@ export type Event =
       from: Point;
       to: Point;
       movedDistance: number;
+    }
+  | {
+      type: "AdvanceDeclared";
+      unitId: string;
+      roll: number;
+      maxDistance: number;
     }
   | {
       type: "PileInMoved";
@@ -357,6 +380,24 @@ export type Event =
       defenderHits: number;
       defenderWounds: number;
       defenderUnsaved: number;
+    }
+  | {
+      type: "MeleeInitiativeStepResolved";
+      attackerId: string;
+      defenderId: string;
+      initiative: number;
+      attackerStrikers: number;
+      attackerAttacks: number;
+      attackerHits: number;
+      attackerWounds: number;
+      attackerUnsavedInflicted: number;
+      attackerRemovedModelIds: string[];
+      defenderStrikers: number;
+      defenderAttacks: number;
+      defenderHits: number;
+      defenderWounds: number;
+      defenderUnsavedInflicted: number;
+      defenderRemovedModelIds: string[];
     }
   | {
       type: "CombatResolved";

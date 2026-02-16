@@ -315,11 +315,17 @@ export function createInitialState(seed: number): GameState {
       features: []
     },
     pendingShooting: null,
+    pendingAdvance: null,
     pendingCharge: null,
     pendingMelee: null,
     pendingConsolidation: null,
+    phaseStartModelsRemaining: {},
     rngState: seed >>> 0
   };
+
+  initialState.phaseStartModelsRemaining = Object.fromEntries(
+    Object.entries(initialState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+  );
 
   const captain = initialState.units["unit-1"];
   if (captain?.models[0]) {
@@ -337,6 +343,33 @@ export function createInitialState(seed: number): GameState {
         i === 0
           ? { id: "mw_power_sword", ap: 2 }
           : { id: "mw_power_fist", ap: 2, strengthMultiplier: 2, strikesAtInitiative1: true };
+      model.role = i === 0 ? "sergeant" : "line";
+    }
+  }
+
+  const boyzMob = initialState.units["unit-3"];
+  if (boyzMob) {
+    const bigShoota = {
+      id: "w_big_shoota",
+      range: 36,
+      strength: 5,
+      ap: 5,
+      type: "assault" as const,
+      shots: 3
+    };
+    const bigShootaIndexes = [boyzMob.models.length - 1, boyzMob.models.length - 2];
+    for (let i = 0; i < bigShootaIndexes.length; i += 1) {
+      const index = bigShootaIndexes[i];
+      if (index === undefined) {
+        continue;
+      }
+      const model = boyzMob.models[index];
+      if (!model) {
+        continue;
+      }
+      model.name = `Boy (Big Shoota) ${i + 1}`;
+      model.role = "big_shoota";
+      model.rangedWeapon = { ...bigShoota };
     }
   }
 

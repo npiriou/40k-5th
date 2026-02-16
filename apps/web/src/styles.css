@@ -209,6 +209,24 @@ body,
 
 .hud-actions-empty {
   min-height: 126px;
+  color: #af9a79;
+  font-size: 12px;
+}
+
+.hud-actions-list {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+
+.hud-action-button {
+  width: 100%;
+}
+
+.hud-actions-note {
+  color: #d8c49d;
+  font-size: 12px;
+  line-height: 1.35;
 }
 
 .portrait-slot {

@@ -571,6 +571,66 @@ function firstEngagedEnemy(state: GameState, unit: UnitState): UnitState | null 
   return candidates[0] ?? null;
 }
 
+function resolveCasualtyMoraleAtEndOfPhase(state: GameState, events: Event[], rng: RulesRng): void {
+  const unitIds = Object.keys(state.units).sort((a, b) => a.localeCompare(b));
+  for (const unitId of unitIds) {
+    const unit = state.units[unitId];
+    if (!unit || unit.modelsRemaining <= 0 || unit.status.fallingBack) {
+      continue;
+    }
+
+    const phaseStartModels = state.phaseStartModelsRemaining[unitId] ?? unit.modelsRemaining;
+    if (phaseStartModels <= 0) {
+      continue;
+    }
+    const lossesThisPhase = Math.max(0, phaseStartModels - unit.modelsRemaining);
+    const moraleTriggerLosses = Math.max(1, Math.ceil(phaseStartModels * 0.25));
+    if (lossesThisPhase < moraleTriggerLosses) {
+      continue;
+    }
+
+    const moraleRoll = roll2D6(rng);
+    const leadership = unitLeadershipValue(unit);
+    const passedMorale = moraleRoll.total <= leadership;
+    events.push({
+      type: "MoraleTested",
+      unitId: unit.id,
+      leadership,
+      rolls: moraleRoll.rolls,
+      total: moraleRoll.total,
+      passed: passedMorale,
+      trigger: "casualties"
+    });
+
+    if (passedMorale) {
+      continue;
+    }
+
+    const fallbackTo = fallbackDestination(state, unit, moraleRoll.total);
+    const movedFallback = withUnitPosition(unit, fallbackTo);
+    state.units[unit.id] = {
+      ...movedFallback,
+      status: {
+        ...movedFallback.status,
+        fallingBack: true
+      }
+    };
+    events.push({
+      type: "FallbackMoved",
+      unitId: unit.id,
+      from: { ...unit.pos },
+      to: fallbackTo,
+      distance: distance(unit.pos, fallbackTo),
+      reason: "failed_morale"
+    });
+    const fallbackUnit = state.units[unit.id];
+    if (fallbackUnit && shouldDestroyFleeingUnitOffTable(state, fallbackUnit)) {
+      destroyUnit(state, events, fallbackUnit.id);
+    }
+    pushCoherencyEvent(events, state.units[unit.id]);
+  }
+}
+
 export function applyAction(state: GameState, action: Action, rng: RulesRng): ActionResult {
   const legal = isActionLegal(state, action);
   if (!legal.ok) {
@@ -599,6 +659,10 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
 
   if (action.type === "EndPhase") {
     const fromPhase = nextState.phase;
+    if (fromPhase !== "assault") {
+      // BRB v5: 25% casualty morale checks are evaluated at end of phase (excluding close combat losses).
+      resolveCasualtyMoraleAtEndOfPhase(nextState, events, rng);
+    }
     const currentIdx = Math.max(PHASE_ORDER.indexOf(fromPhase), 0);
     const nextIdx = (currentIdx + 1) % PHASE_ORDER.length;
     const toPhase = PHASE_ORDER[nextIdx] ?? "movement";
@@ -606,6 +670,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     nextState.phase = toPhase;
     nextState.selectedUnitId = null;
     nextState.pendingShooting = null;
+    nextState.pendingAdvance = null;
     nextState.pendingCharge = null;
     nextState.pendingMelee = null;
     nextState.pendingConsolidation = null;
@@ -671,6 +736,9 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         pushCoherencyEvent(events, nextState.units[unit.id]);
       }
     }
+    nextState.phaseStartModelsRemaining = Object.fromEntries(
+      Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+    );
     normalizeEngagementState(nextState);
     nextState.rngState = rng.getState();
     events.push({
@@ -698,6 +766,85 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     nextState.rngState = rng.getState();
 
     events.push({ type: "DistanceMeasured", unitId: action.unitId, from: { ...unit.pos }, to: clampedTo, distance: movedDistance });
+    events.push({
+      type: "UnitMoved",
+      unitId: action.unitId,
+      from: { ...unit.pos },
+      to: clampedTo,
+      movedDistance
+    });
+    pushCoherencyEvent(events, nextState.units[action.unitId]);
+
+    return { nextState, events };
+  }
+
+  if (action.type === "DeclareAdvance") {
+    const unit = nextState.units[action.unitId];
+    if (!unit) {
+      return {
+        nextState: { ...state, rngState: rng.getState() },
+        events: [{ type: "ActionRejected", actionType: action.type, reason: "Unit not found at apply time." }]
+      };
+    }
+
+    const roll = (rng.nextU32() % 6) + 1;
+    nextState.units[action.unitId] = {
+      ...unit,
+      status: {
+        ...unit.status,
+        hasShot: true,
+        hasRun: true
+      }
+    };
+    nextState.pendingAdvance = {
+      unitId: unit.id,
+      maxDistance: roll,
+      roll
+    };
+    nextState.selectedUnitId = unit.id;
+    nextState.rngState = rng.getState();
+
+    events.push({
+      type: "AdvanceDeclared",
+      unitId: unit.id,
+      roll,
+      maxDistance: roll
+    });
+    return { nextState, events };
+  }
+
+  if (action.type === "ResolveAdvance") {
+    const pending = nextState.pendingAdvance;
+    const unit = nextState.units[action.unitId];
+    if (!pending || !unit || pending.unitId !== action.unitId) {
+      return {
+        nextState: { ...state, rngState: rng.getState() },
+        events: [{ type: "ActionRejected", actionType: action.type, reason: "Pending advance context is invalid." }]
+      };
+    }
+
+    const clampedTo = clampMoveDistance(unit.pos, action.to, pending.maxDistance);
+    const movedDistance = distance(unit.pos, clampedTo);
+    const moved = withUnitPosition(unit, clampedTo);
+    nextState.units[action.unitId] = {
+      ...moved,
+      status: {
+        ...moved.status,
+        hasMoved: true,
+        hasRun: true,
+        hasShot: true
+      }
+    };
+    nextState.pendingAdvance = null;
+    nextState.rngState = rng.getState();
+
+    events.push({
+      type: "DistanceMeasured",
+      unitId: action.unitId,
+      from: { ...unit.pos },
+      to: clampedTo,
+      distance: movedDistance
+    });
     events.push({
       type: "UnitMoved",
       unitId: action.unitId,
@@ -1052,57 +1199,6 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     });
     pushCoherencyEvent(events, nextState.units[target.id]);
 
-    if (afterModels > 0) {
-      const moraleTriggerLosses = Math.max(1, Math.ceil(beforeModels * 0.25));
-      if (removedModels >= moraleTriggerLosses && !target.status.fallingBack) {
-        const moraleRoll = roll2D6(rng);
-        const targetLeadership = unitLeadershipValue(target);
-        const passedMorale = moraleRoll.total <= targetLeadership;
-        events.push({
-          type: "MoraleTested",
-          unitId: target.id,
-          leadership: targetLeadership,
-          rolls: moraleRoll.rolls,
-          total: moraleRoll.total,
-          passed: passedMorale,
-          trigger: "casualties"
-        });
-
-        if (!passedMorale) {
-          const fallbackDistance = moraleRoll.total;
-          const targetAfterCasualties = nextState.units[target.id];
-          if (!targetAfterCasualties) {
-            return {
-              nextState: { ...state, rngState: rng.getState() },
-              events: [{ type: "ActionRejected", actionType: action.type, reason: "Target missing during morale fallback." }]
-            };
-          }
-          const fallbackTo = fallbackDestination(nextState, targetAfterCasualties, fallbackDistance);
-          const movedFallback = withUnitPosition(targetAfterCasualties, fallbackTo);
-          nextState.units[target.id] = {
-            ...movedFallback,
-            status: {
-              ...movedFallback.status,
-              fallingBack: true
-            }
-          };
-          events.push({
-            type: "FallbackMoved",
-            unitId: target.id,
-            from: { ...target.pos },
-            to: fallbackTo,
-            distance: distance(target.pos, fallbackTo),
-            reason: "failed_morale"
-          });
-          const fallbackUnit = nextState.units[target.id];
-          if (fallbackUnit && shouldDestroyFleeingUnitOffTable(nextState, fallbackUnit)) {
-            destroyUnit(nextState, events, fallbackUnit.id);
-          }
-          pushCoherencyEvent(events, nextState.units[target.id]);
-        }
-      }
-    }
-
     return { nextState, events };
   }
 
@@ -1389,12 +1485,37 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       defenderUnsaved += defenderUnsavedStep;
       attackerUnsaved += attackerUnsavedStep;
 
+      let attackerRemovedModelIdsStep: string[] = [];
+      let defenderRemovedModelIdsStep: string[] = [];
       if (attackerUnsavedStep > 0) {
-        attackerWorking = allocateModelCasualties(attackerWorking, attackerUnsavedStep, defenderWorking.pos).updatedUnit;
+        const allocation = allocateModelCasualties(attackerWorking, attackerUnsavedStep, defenderWorking.pos);
+        attackerWorking = allocation.updatedUnit;
+        attackerRemovedModelIdsStep = allocation.removedModelIds;
       }
       if (defenderUnsavedStep > 0) {
-        defenderWorking = allocateModelCasualties(defenderWorking, defenderUnsavedStep, attackerWorking.pos).updatedUnit;
+        const allocation = allocateModelCasualties(defenderWorking, defenderUnsavedStep, attackerWorking.pos);
+        defenderWorking = allocation.updatedUnit;
+        defenderRemovedModelIdsStep = allocation.removedModelIds;
       }
+
+      events.push({
+        type: "MeleeInitiativeStepResolved",
+        attackerId,
+        defenderId,
+        initiative: stepInitiative,
+        attackerStrikers: attackerStrikers.length,
+        attackerAttacks: attackerStep.attacks,
+        attackerHits: attackerStep.hits,
+        attackerWounds: attackerStep.woundsByAp.length,
+        attackerUnsavedInflicted: defenderUnsavedStep,
+        attackerRemovedModelIds: attackerRemovedModelIdsStep,
+        defenderStrikers: defenderStrikers.length,
+        defenderAttacks: defenderStep.attacks,
+        defenderHits: defenderStep.hits,
+        defenderWounds: defenderStep.woundsByAp.length,
+        defenderUnsavedInflicted: attackerUnsavedStep,
+        defenderRemovedModelIds: defenderRemovedModelIdsStep
+      });
       if (attackerWorking.modelsRemaining <= 0 || defenderWorking.modelsRemaining <= 0) {
         break;
       }

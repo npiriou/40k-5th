@@ -182,6 +182,67 @@ describe("determinism", () => {
     expect(resolved.events.some((event) => event.type === "CasualtiesApplied")).toBe(true);
   });
 
+  test("declare advance rolls distance and commits unit to non-shooting path", () => {
+    const { state } = toShootingPhase(42);
+    const rng = fixedRng([2]);
+
+    const declared = applyAction(state, { type: "DeclareAdvance", unitId: "unit-1" }, rng);
+    const advance = declared.events.find(
+      (event): event is Extract<Event, { type: "AdvanceDeclared" }> => event.type === "AdvanceDeclared"
+    );
+
+    expect(advance?.roll).toBe(3);
+    expect(declared.nextState.pendingAdvance?.unitId).toBe("unit-1");
+    expect(declared.nextState.pendingAdvance?.maxDistance).toBe(3);
+    expect(declared.nextState.units["unit-1"]?.status.hasRun).toBe(true);
+    expect(declared.nextState.units["unit-1"]?.status.hasShot).toBe(true);
+
+    const shootingAttempt = applyAction(
+      declared.nextState,
+      { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" },
+      rng
+    );
+    expect(shootingAttempt.events[0]).toMatchObject({ type: "ActionRejected" });
+  });
+
+  test("resolve advance moves up to rolled distance and clears pending advance", () => {
+    const { state } = toShootingPhase(43);
+    const rng = fixedRng([5]);
+    const declared = applyAction(state, { type: "DeclareAdvance", unitId: "unit-1" }, rng);
+    const resolved = applyAction(
+      declared.nextState,
+      { type: "ResolveAdvance", unitId: "unit-1", to: { x: 0, y: 6 } },
+      rng
+    );
+    const moved = resolved.events.find((event): event is Extract<Event, { type: "UnitMoved" }> => event.type === "UnitMoved");
+
+    expect(moved).toBeTruthy();
+    expect(moved?.movedDistance).toBeCloseTo(6, 5);
+    expect(resolved.nextState.pendingAdvance).toBe(null);
+    expect(resolved.nextState.units["unit-1"]?.status.hasMoved).toBe(true);
+    expect(resolved.nextState.units["unit-1"]?.status.hasRun).toBe(true);
+    expect(resolved.nextState.units["unit-1"]?.status.hasShot).toBe(true);
+  });
+
+  test("unit that advanced in shooting cannot declare charge in assault phase", () => {
+    const { state } = toShootingPhase(44);
+    const rng = fixedRng([0]);
+
+    const declared = applyAction(state, { type: "DeclareAdvance", unitId: "unit-1" }, rng);
+    const resolved = applyAction(
+      declared.nextState,
+      { type: "ResolveAdvance", unitId: "unit-1", to: { x: 7, y: 6 } },
+      rng
+    );
+    const assault = applyAction(resolved.nextState, { type: "EndPhase" }, rng).nextState;
+    const charge = applyAction(assault, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-3" }, rng);
+
+    expect(charge.events[0]).toMatchObject({
+      type: "ActionRejected",
+      reason: "Units that advanced cannot charge this assault phase."
+    });
+  });
+
   test("cover is applied when target is in cover terrain", () => {
     const { state, rng } = toShootingPhase(8);
     state.board.features = [{ kind: "cover", rect: { x: 10, y: 4, w: 6, h: 6 }, coverValue: 4 }];
@@ -303,25 +364,30 @@ describe("determinism", () => {
     expect(result.events[0]).toMatchObject({ type: "ActionRejected" });
   });
 
-  test("failed morale after casualties causes fallback move", () => {
+  test("failed morale after 25% casualties causes fallback move at end of phase", () => {
     let state = createInitialState(13);
     state = applyAction(state, { type: "EndPhase" }, createRng(13)).nextState;
     state.board.features = [];
     if (!state.units["unit-3"]) {
       throw new Error("Expected unit-3 to exist.");
     }
+    state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 4);
     state.units["unit-3"].modelsRemaining = 4;
+    state.phaseStartModelsRemaining["unit-3"] = 4;
     const rng = fixedRng([5, 5, 5, 5, 5, 5]);
 
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
     const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+    const endedPhase = applyAction(resolved.nextState, { type: "EndPhase" }, rng);
 
-    expect(resolved.events.some((event) => event.type === "MoraleTested")).toBe(true);
-    expect(resolved.events.some((event) => event.type === "FallbackMoved")).toBe(true);
-    expect(resolved.nextState.units["unit-3"]?.status.fallingBack).toBe(true);
+    expect(resolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
+    expect(resolved.events.some((event) => event.type === "FallbackMoved")).toBe(false);
+    expect(endedPhase.events.some((event) => event.type === "MoraleTested")).toBe(true);
+    expect(endedPhase.events.some((event) => event.type === "FallbackMoved")).toBe(true);
+    expect(endedPhase.nextState.units["unit-3"]?.status.fallingBack).toBe(true);
   });
 
-  test("fleeing unit is destroyed when fallback carries any model beyond table edge (shooting morale)", () => {
+  test("fleeing unit is destroyed when end-phase shooting morale fallback carries a model beyond table edge", () => {
     let state = createInitialState(32);
     state = applyAction(state, { type: "EndPhase" }, createRng(32)).nextState;
     state.board.features = [];
@@ -332,20 +398,64 @@ describe("determinism", () => {
     setUnitPos(state, "unit-3", { x: state.board.width - 0.4, y: 6 });
     state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 4);
     state.units["unit-3"].modelsRemaining = 4;
+    state.phaseStartModelsRemaining["unit-3"] = 4;
     const rng = fixedRng([5, 5, 5, 5, 5, 5]);
 
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
     const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
-    const targetAfter = resolved.nextState.units["unit-3"];
+    const endedPhase = applyAction(resolved.nextState, { type: "EndPhase" }, rng);
+    const targetAfter = endedPhase.nextState.units["unit-3"];
     if (!targetAfter) {
       throw new Error("Expected unit-3 to exist after shooting.");
     }
 
-    expect(resolved.events.some((event) => event.type === "FallbackMoved")).toBe(true);
-    expect(resolved.events.some((event) => event.type === "CasualtiesApplied" && event.targetId === "unit-3")).toBe(true);
+    expect(resolved.events.some((event) => event.type === "FallbackMoved")).toBe(false);
+    expect(endedPhase.events.some((event) => event.type === "FallbackMoved")).toBe(true);
+    expect(endedPhase.events.some((event) => event.type === "CasualtiesApplied" && event.targetId === "unit-3")).toBe(true);
     expect(targetAfter.modelsRemaining).toBe(0);
     expect(targetAfter.models.length).toBe(0);
     expect(targetAfter.status.fallingBack).toBe(false);
+  });
+
+  test("25% casualty morale is aggregated across the full phase", () => {
+    let state = createInitialState(41);
+    state = applyAction(state, { type: "EndPhase" }, createRng(41)).nextState;
+    state.board.features = [];
+    if (!state.units["unit-1"] || !state.units["unit-3"] || !state.units["unit-6"]) {
+      throw new Error("Expected unit-1, unit-3, and unit-6 to exist.");
+    }
+
+    state.units["unit-1"].weapon = { id: "w_test_single_1", range: 48, strength: 10, ap: 1, type: "heavy", shots: 1 };
+    state.units["unit-6"].weapon = { id: "w_test_single_2", range: 48, strength: 10, ap: 1, type: "heavy", shots: 1 };
+    state.units["unit-1"].status.hasMoved = false;
+    state.units["unit-6"].status.hasMoved = false;
+    state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 8);
+    state.units["unit-3"].modelsRemaining = 8;
+    state.phaseStartModelsRemaining["unit-3"] = 8;
+    setUnitPos(state, "unit-6", { x: 9, y: 9 });
+    setUnitPos(state, "unit-3", { x: 12, y: 7 });
+
+    const rng = fixedRng([5, 5, 5, 5, 5, 5]);
+
+    const firstDeclared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
+    const firstResolved = applyAction(firstDeclared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+    const secondDeclared = applyAction(
+      firstResolved.nextState,
+      { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" },
+      rng
+    );
+    const secondResolved = applyAction(secondDeclared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
+    const endedPhase = applyAction(secondResolved.nextState, { type: "EndPhase" }, rng);
+    const morale = endedPhase.events.find(
+      (event): event is Extract<Event, { type: "MoraleTested" }> => event.type === "MoraleTested" && event.unitId === "unit-3"
+    );
+
+    expect(firstResolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
+    expect(secondResolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
+    expect(secondResolved.nextState.units["unit-3"]?.modelsRemaining).toBe(6);
+    expect(morale?.trigger).toBe("casualties");
+    expect(morale?.passed).toBe(false);
+    expect(endedPhase.events.some((event) => event.type === "FallbackMoved" && event.unitId === "unit-3")).toBe(true);
   });
 
   test("regroup test runs at start of movement for falling back active player", () => {
@@ -693,10 +803,66 @@ describe("determinism", () => {
     state = applyAction(state, { type: "ResolveCharge", chargerId: "unit-1" }, rng).nextState;
 
     const melee = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
+    const meleeRound = melee.events.find(
+      (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
+    );
+    const initiativeSteps = melee.events.filter(
+      (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
+    );
 
+    expect(meleeRound).toBeTruthy();
     expect(melee.events.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
+    expect(initiativeSteps.length).toBeGreaterThan(0);
+    expect(initiativeSteps.map((step) => step.initiative)).toEqual(
+      initiativeSteps.map((step) => step.initiative).slice().sort((a, b) => b - a)
+    );
+    expect(initiativeSteps.reduce((total, step) => total + step.attackerAttacks, 0)).toBe(meleeRound?.attackerAttacks);
+    expect(initiativeSteps.reduce((total, step) => total + step.attackerHits, 0)).toBe(meleeRound?.attackerHits);
+    expect(initiativeSteps.reduce((total, step) => total + step.attackerWounds, 0)).toBe(meleeRound?.attackerWounds);
+    expect(initiativeSteps.reduce((total, step) => total + step.attackerUnsavedInflicted, 0)).toBe(meleeRound?.defenderUnsaved);
+    expect(initiativeSteps.reduce((total, step) => total + step.defenderAttacks, 0)).toBe(meleeRound?.defenderAttacks);
+    expect(initiativeSteps.reduce((total, step) => total + step.defenderHits, 0)).toBe(meleeRound?.defenderHits);
+    expect(initiativeSteps.reduce((total, step) => total + step.defenderWounds, 0)).toBe(meleeRound?.defenderWounds);
+    expect(initiativeSteps.reduce((total, step) => total + step.defenderUnsavedInflicted, 0)).toBe(meleeRound?.attackerUnsaved);
     expect(melee.events.some((event) => event.type === "CombatResolved")).toBe(true);
     expect(melee.nextState.pendingMelee).toBe(null);
+  });
+
+  test("losing close combat applies leadership penalty equal to combat margin", () => {
+    const rng = fixedRng([5, 5, 0, 5, 5, 0, 0, 0, 0, 0]);
+    const state = createInitialState(36);
+    state.phase = "assault";
+    state.activePlayerId = "player-1";
+    if (!state.units["unit-1"] || !state.units["unit-3"]) {
+      throw new Error("Expected unit-1 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-1", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 11, y: 10 });
+    state.units["unit-1"].models[0].attacks = 1;
+    state.units["unit-1"].attacksPerModel = 1;
+    state.units["unit-1"].status.locked = true;
+    state.units["unit-1"].status.hasFought = false;
+    state.units["unit-1"].engagedWith = ["unit-3"];
+    state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 2);
+    state.units["unit-3"].modelsRemaining = 2;
+    state.units["unit-3"].attacksPerModel = 1;
+    state.units["unit-3"].status.locked = true;
+    state.units["unit-3"].status.hasFought = false;
+    state.units["unit-3"].engagedWith = ["unit-1"];
+    state.pendingMelee = { attackerId: "unit-1", defenderId: "unit-3" };
+
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
+    const combat = result.events.find(
+      (event): event is Extract<Event, { type: "CombatResolved" }> => event.type === "CombatResolved"
+    );
+    const morale = result.events.find(
+      (event): event is Extract<Event, { type: "MoraleTested" }> => event.type === "MoraleTested" && event.trigger === "combat"
+    );
+
+    expect(combat?.loserId).toBe("unit-3");
+    expect(combat?.margin).toBe(1);
+    expect(morale?.unitId).toBe("unit-3");
+    expect(morale?.leadership).toBe(6);
   });
 
   test("power klaw attacks at initiative 1 and can be removed before striking", () => {
@@ -722,8 +888,14 @@ describe("determinism", () => {
     const melee = result.events.find(
       (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
     );
+    const initiativeSteps = result.events.filter(
+      (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
+    );
 
     expect(melee).toBeTruthy();
+    expect(initiativeSteps.length).toBe(1);
+    expect(initiativeSteps[0]?.initiative).toBe(5);
+    expect(initiativeSteps[0]?.defenderAttacks).toBe(0);
     expect(melee?.defenderAttacks).toBe(0);
     expect(result.nextState.units["unit-4"]?.modelsRemaining).toBe(0);
   });
@@ -920,6 +1092,21 @@ describe("determinism", () => {
 
     const first = runAssault(17);
     const second = runAssault(17);
+
+    expect(first.hash).toBe(second.hash);
+    expect(JSON.stringify(first.events)).toBe(JSON.stringify(second.events));
+  });
+
+  test("advance sequence is deterministic", () => {
+    const actions: Action[] = [
+      { type: "EndPhase" },
+      { type: "DeclareAdvance", unitId: "unit-1" },
+      { type: "ResolveAdvance", unitId: "unit-1", to: { x: 0, y: 6 } },
+      { type: "EndPhase" }
+    ];
+
+    const first = run(45, actions);
+    const second = run(45, actions);
 
     expect(first.hash).toBe(second.hash);
     expect(JSON.stringify(first.events)).toBe(JSON.stringify(second.events));
