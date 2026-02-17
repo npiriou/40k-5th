@@ -115,6 +115,18 @@ export function formatEventLine(event: Event, nextState: GameState, helpers: Hel
   if (event.type === "ConsolidationPending") {
     return `${event.type}: ${helpers.unitLabel(event.unitId, nextState)} up to ${event.maxDistance.toFixed(1)}"`;
   }
+  if (event.type === "WoundAllocationPending") {
+    return `${event.type}: ${event.source} ${helpers.factionLabel(event.controllerPlayerId)} allocates ${event.totalUnsavedWounds} wound(s) on ${helpers.unitLabel(event.targetId, nextState)} before saves (BRB v5).`;
+  }
+  if (event.type === "WoundAllocated") {
+    return `${event.type}: ${helpers.unitLabel(event.targetUnitId, nextState)} model ${event.modelId} (${event.allocationIndex}/${event.totalAllocations})`;
+  }
+  if (event.type === "IndependentCharacterJoined") {
+    return `${helpers.unitLabel(event.icUnitId, nextState)} joined ${helpers.unitLabel(event.unitId, nextState)}.`;
+  }
+  if (event.type === "IndependentCharacterLeft") {
+    return `${helpers.unitLabel(event.icUnitId, nextState)} left ${helpers.unitLabel(event.unitId, nextState)}.`;
+  }
   if (event.type === "MeleeInitiativeStepResolved") {
     return `${event.type}: I${event.initiative} ${helpers.unitLabel(event.attackerId, nextState)} dealt ${event.attackerUnsavedInflicted} to ${helpers.unitLabel(event.defenderId, nextState)}; ${helpers.unitLabel(event.defenderId, nextState)} dealt ${event.defenderUnsavedInflicted} to ${helpers.unitLabel(event.attackerId, nextState)}`;
   }

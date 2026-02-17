@@ -63,6 +63,7 @@ export function moveUnitTo(state: GameState, unitId: string, to: { x: number; y:
   }
   const dx = to.x - unit.pos.x;
   const dy = to.y - unit.pos.y;
+  const moved = Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6;
   return {
     ...state,
     units: {
@@ -70,6 +71,7 @@ export function moveUnitTo(state: GameState, unitId: string, to: { x: number; y:
       [unitId]: {
         ...unit,
         pos: { ...to },
+        ...(unit.vehicleState && moved ? { facingRadians: Math.atan2(dy, dx) } : {}),
         models: unit.models.map((model) => ({
           ...model,
           pos: {
@@ -136,6 +138,11 @@ export function isAiActiveTurn(
 ): boolean {
   if (mode !== "battle" || aiPlayerId === null) {
     return false;
+  }
+
+  const pendingWoundAllocation = state.pendingWoundAllocation;
+  if (pendingWoundAllocation) {
+    return pendingWoundAllocation.controllerPlayerId === aiPlayerId;
   }
 
   const pendingConsolidation = state.pendingConsolidation;

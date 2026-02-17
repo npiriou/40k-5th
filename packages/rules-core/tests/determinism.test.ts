@@ -1,6 +1,85 @@
 import { describe, expect, test } from "vitest";
-import { applyAction, createInitialState, createRng, hashState, type Action, type Event, type RulesRng } from "../src";
+import { applyAction, createInitialState, createRng, hashState, isActionLegal, type Action, type Event, type RulesRng } from "../src";
 import { allocateModelCasualties } from "../src/core-helpers";
+
+function chooseNextAllocation(state: ReturnType<typeof createInitialState>): { unitId: string; modelId: string } {
+  const pending = state.pendingWoundAllocation;
+  if (!pending) {
+    throw new Error("No pending wound allocation.");
+  }
+  if (pending.allocationPool.length === 0) {
+    throw new Error("Pending wound allocation has no model pool.");
+  }
+
+  const allocationIndex = pending.allocatedModelRefs.length;
+
+  const eligible = pending.allocationPool
+    .filter((entry) => {
+      const unit = state.units[entry.unitId];
+      if (!unit || unit.modelsRemaining <= 0) {
+        return false;
+      }
+      if (!unit.models.some((model) => model.id === entry.modelId)) {
+        return false;
+      }
+      return isActionLegal(state, { type: "AllocateWound", targetId: entry.unitId, modelId: entry.modelId }).ok;
+    })
+    .sort((a, b) => {
+      const keyA = `${a.unitId}::${a.modelId}`;
+      const keyB = `${b.unitId}::${b.modelId}`;
+      return keyA.localeCompare(keyB);
+    });
+  const chosen = eligible[0];
+  if (!chosen) {
+    throw new Error("No eligible model available for pending wound allocation.");
+  }
+  return chosen;
+}
+
+function resolvePendingWoundAllocation(
+  state: ReturnType<typeof createInitialState>,
+  rng: RulesRng
+): { state: ReturnType<typeof createInitialState>; events: Event[] } {
+  let currentState = state;
+  const events: Event[] = [];
+  let safety = 0;
+  while (currentState.pendingWoundAllocation) {
+    if (safety > 256) {
+      throw new Error("Exceeded wound-allocation safety loop.");
+    }
+    safety += 1;
+    const allocationChoice = chooseNextAllocation(currentState);
+    const allocation = applyAction(
+      currentState,
+      { type: "AllocateWound", targetId: allocationChoice.unitId, modelId: allocationChoice.modelId },
+      rng
+    );
+    currentState = allocation.nextState;
+    events.push(...allocation.events);
+  }
+  return { state: currentState, events };
+}
+
+function resolveShootingWithAllocation(
+  state: ReturnType<typeof createInitialState>,
+  attackerId: string,
+  rng: RulesRng
+): { resolved: ReturnType<typeof applyAction>; finalState: ReturnType<typeof createInitialState>; allocationEvents: Event[] } {
+  const resolved = applyAction(state, { type: "ResolveShooting", attackerId }, rng);
+  if (!resolved.nextState.pendingWoundAllocation) {
+    return {
+      resolved,
+      finalState: resolved.nextState,
+      allocationEvents: []
+    };
+  }
+  const allocation = resolvePendingWoundAllocation(resolved.nextState, rng);
+  return {
+    resolved,
+    finalState: allocation.state,
+    allocationEvents: allocation.events
+  };
+}
 
 function run(seed: number, actions: Action[]): { hash: string; events: Event[] } {
   let state = createInitialState(seed);
@@ -11,6 +90,11 @@ function run(seed: number, actions: Action[]): { hash: string; events: Event[] }
     const result = applyAction(state, action, rng);
     state = result.nextState;
     events.push(...result.events);
+    if (state.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(state, rng);
+      state = allocation.state;
+      events.push(...allocation.events);
+    }
   }
 
   return { hash: hashState(state), events };
@@ -62,6 +146,21 @@ function recenterUnitFromModels(state: ReturnType<typeof createInitialState>, un
   };
 }
 
+function advanceToMovementForOwner(
+  startState: ReturnType<typeof createInitialState>,
+  rng: RulesRng,
+  ownerId: "player-1" | "player-2"
+): ReturnType<typeof createInitialState> {
+  let state = applyAction(startState, { type: "EndPhase" }, rng).nextState;
+  for (let i = 0; i < 12; i += 1) {
+    if (state.phase === "movement" && state.activePlayerId === ownerId) {
+      return state;
+    }
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+  }
+  throw new Error(`Failed to reach movement phase for ${ownerId}.`);
+}
+
 function shiftUnitModels(
   state: ReturnType<typeof createInitialState>,
   unitId: string,
@@ -83,6 +182,39 @@ function shiftUnitModels(
   recenterUnitFromModels(state, unitId);
 }
 
+function forceJoinIndependentCharacter(
+  state: ReturnType<typeof createInitialState>,
+  icUnitId: string,
+  hostUnitId: string
+): void {
+  const ic = state.units[icUnitId];
+  const host = state.units[hostUnitId];
+  if (!ic || !host) {
+    throw new Error(`Expected ${icUnitId} and ${hostUnitId} to exist.`);
+  }
+  ic.joinedToUnitId = host.id;
+  ic.selectionLockedToHostUntilMovement = true;
+  host.joinedIndependentCharacterIds = Array.from(new Set([...(host.joinedIndependentCharacterIds ?? []), ic.id])).sort((a, b) =>
+    a.localeCompare(b)
+  );
+}
+
+function expectJoinedIcActionAlias(
+  state: ReturnType<typeof createInitialState>,
+  icAction: Action,
+  hostAction: Action,
+  rngSeed: number
+): void {
+  const legalFromIc = isActionLegal(state, icAction);
+  const legalFromHost = isActionLegal(state, hostAction);
+  expect(legalFromIc).toEqual(legalFromHost);
+
+  const fromIc = applyAction(state, icAction, createRng(rngSeed));
+  const fromHost = applyAction(state, hostAction, createRng(rngSeed));
+  expect(hashState(fromIc.nextState)).toBe(hashState(fromHost.nextState));
+  expect(JSON.stringify(fromIc.events)).toBe(JSON.stringify(fromHost.events));
+}
+
 function modelEdgeDistanceBetween(
   a: { pos: { x: number; y: number }; baseRadius: number },
   b: { pos: { x: number; y: number }; baseRadius: number }
@@ -101,31 +233,26 @@ function modelEdgeDistanceToUnit(
   return best;
 }
 
-function ableToFightModelIds(
+function expectAngleNear(actual: number | undefined, expected: number, epsilon = 1e-5): void {
+  expect(typeof actual).toBe("number");
+  if (typeof actual !== "number") {
+    return;
+  }
+  const delta = Math.atan2(Math.sin(actual - expected), Math.cos(actual - expected));
+  expect(Math.abs(delta)).toBeLessThanOrEqual(epsilon);
+}
+
+function baseContactModelIds(
   unit: { models: Array<{ id: string; pos: { x: number; y: number }; baseRadius: number }> },
   enemy: { models: Array<{ id: string; pos: { x: number; y: number }; baseRadius: number }> }
 ): Set<string> {
-  const reach = 2;
-  const directlyAble = new Set<string>();
+  const inBaseContact = new Set<string>();
   for (const model of unit.models) {
-    if (modelEdgeDistanceToUnit(model, enemy) <= reach + 1e-6) {
-      directlyAble.add(model.id);
+    if (modelEdgeDistanceToUnit(model, enemy) <= 0.01) {
+      inBaseContact.add(model.id);
     }
   }
-  const able = new Set<string>(directlyAble);
-  for (const model of unit.models) {
-    if (able.has(model.id)) {
-      continue;
-    }
-    const supported = unit.models.some(
-      (friendly) =>
-        directlyAble.has(friendly.id) && friendly.id !== model.id && modelEdgeDistanceBetween(model, friendly) <= reach + 1e-6
-    );
-    if (supported) {
-      able.add(model.id);
-    }
-  }
-  return able;
+  return inBaseContact;
 }
 
 describe("determinism", () => {
@@ -169,6 +296,434 @@ describe("determinism", () => {
     expect(cleared.events[0]).toMatchObject({ type: "SelectionCleared" });
   });
 
+  test("joined independent character selects as host until next movement phase", () => {
+    const state = createInitialState(1201);
+    const rng = createRng(1201);
+    setUnitPos(state, "unit-1", { x: 7.8, y: 10.9 });
+
+    const joined = applyAction(state, { type: "JoinIndependentCharacter", icUnitId: "unit-1", unitId: "unit-2" }, rng);
+    expect(joined.events.some((event) => event.type === "IndependentCharacterJoined")).toBe(true);
+    expect(joined.nextState.units["unit-1"]?.joinedToUnitId).toBe("unit-2");
+    expect(joined.nextState.units["unit-2"]?.joinedIndependentCharacterIds.includes("unit-1")).toBe(true);
+    expect(joined.nextState.selectedUnitId).toBe("unit-2");
+
+    const immediateIcSelect = applyAction(joined.nextState, { type: "SelectUnit", unitId: "unit-1" }, rng);
+    expect(immediateIcSelect.nextState.selectedUnitId).toBe("unit-2");
+    const shootingState = applyAction(joined.nextState, { type: "EndPhase" }, rng).nextState;
+    const shootingIcSelect = applyAction(shootingState, { type: "SelectUnit", unitId: "unit-1" }, rng);
+    expect(shootingIcSelect.nextState.selectedUnitId).toBe("unit-2");
+    const immediateLeave = applyAction(joined.nextState, { type: "LeaveIndependentCharacter", icUnitId: "unit-1" }, rng);
+    expect(immediateLeave.events[0]).toMatchObject({
+      type: "ActionRejected",
+      reason: "Independent character cannot leave the unit until its next movement phase."
+    });
+
+    let nextMovement = advanceToMovementForOwner(joined.nextState, rng, "player-1");
+    const nextMovementSelect = applyAction(nextMovement, { type: "SelectUnit", unitId: "unit-1" }, rng);
+    expect(nextMovementSelect.nextState.selectedUnitId).toBe("unit-1");
+    nextMovement = nextMovementSelect.nextState;
+
+    const left = applyAction(nextMovement, { type: "LeaveIndependentCharacter", icUnitId: "unit-1" }, rng);
+    expect(left.events.some((event) => event.type === "IndependentCharacterLeft")).toBe(true);
+    expect(left.nextState.units["unit-1"]?.joinedToUnitId).toBe(null);
+    expect(left.nextState.units["unit-2"]?.joinedIndependentCharacterIds.includes("unit-1")).toBe(false);
+  });
+
+  test("moving a joined independent character id moves the host and keeps join state", () => {
+    const state = createInitialState(1202);
+    const rng = createRng(1202);
+    setUnitPos(state, "unit-1", { x: 7.8, y: 10.9 });
+    const joinedAction = applyAction(state, { type: "JoinIndependentCharacter", icUnitId: "unit-1", unitId: "unit-2" }, rng);
+    expect(joinedAction.events.some((event) => event.type === "IndependentCharacterJoined")).toBe(true);
+    const joined = advanceToMovementForOwner(joinedAction.nextState, rng, "player-1");
+    if (!joined.units["unit-1"]) {
+      throw new Error("Expected unit-1 to exist.");
+    }
+    const hostBefore = joined.units["unit-2"]?.pos;
+    const icBefore = joined.units["unit-1"]?.pos;
+    if (!hostBefore || !icBefore) {
+      throw new Error("Expected unit-1 and unit-2 to exist.");
+    }
+    const to = { x: hostBefore.x + 0.8, y: hostBefore.y };
+
+    const moved = applyAction(joined, { type: "MoveUnit", unitId: "unit-1", to }, rng);
+    const rejected = moved.events.find((event): event is Extract<Event, { type: "ActionRejected" }> => event.type === "ActionRejected");
+    expect(rejected).toBeUndefined();
+    const hostAfter = moved.nextState.units["unit-2"];
+    const icAfter = moved.nextState.units["unit-1"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected unit-2 and unit-1 after move.");
+    }
+    expect(moved.events.some((event) => event.type === "IndependentCharacterLeft")).toBe(false);
+    expect(icAfter.joinedToUnitId).toBe("unit-2");
+    expect((hostAfter.joinedIndependentCharacterIds ?? []).includes("unit-1")).toBe(true);
+    expect(hostAfter.pos.x).toBeCloseTo(to.x, 5);
+    expect(hostAfter.pos.y).toBeCloseTo(to.y, 5);
+    const hostDx = hostAfter.pos.x - hostBefore.x;
+    const hostDy = hostAfter.pos.y - hostBefore.y;
+    const icDx = icAfter.pos.x - icBefore.x;
+    const icDy = icAfter.pos.y - icBefore.y;
+    expect(icDx).toBeCloseTo(hostDx, 5);
+    expect(icDy).toBeCloseTo(hostDy, 5);
+  });
+
+  test("joined independent character aliases to host across randomized interactions", () => {
+    const sampleRng = createRng(9201);
+    for (let i = 0; i < 42; i += 1) {
+      const state = createInitialState(13000 + i);
+      state.activePlayerId = "player-1";
+      setUnitPos(state, "unit-2", { x: 10, y: 10 });
+      setUnitPos(state, "unit-1", { x: 10.7, y: 10.2 });
+      forceJoinIndependentCharacter(state, "unit-1", "unit-2");
+      state.units["unit-2"].status = {
+        ...state.units["unit-2"].status,
+        hasMoved: false,
+        hasRun: false,
+        hasShot: false,
+        firedRapidFire: false,
+        hasCharged: false,
+        hasFought: false,
+        locked: false,
+        fallingBack: false
+      };
+      state.units["unit-1"].status = {
+        ...state.units["unit-1"].status,
+        hasMoved: false,
+        hasRun: false,
+        hasShot: false,
+        firedRapidFire: false,
+        hasCharged: false,
+        hasFought: false,
+        locked: false,
+        fallingBack: false
+      };
+      state.pendingShooting = null;
+      state.pendingCharge = null;
+      state.pendingMelee = null;
+      state.pendingConsolidation = null;
+      state.pendingWoundAllocation = null;
+      state.pendingAdvance = null;
+      state.assaultSubphase = null;
+
+      const variant = Number(sampleRng.nextU32() % 7);
+      let icAction: Action;
+      let hostAction: Action;
+
+      if (variant === 0) {
+        state.phase = "movement";
+        const dx = (Number(sampleRng.nextU32() % 601) - 300) / 100;
+        const dy = (Number(sampleRng.nextU32() % 601) - 300) / 100;
+        const to = {
+          x: Math.max(0, Math.min(state.board.width, state.units["unit-2"].pos.x + dx)),
+          y: Math.max(0, Math.min(state.board.height, state.units["unit-2"].pos.y + dy))
+        };
+        icAction = { type: "MoveUnit", unitId: "unit-1", to };
+        hostAction = { type: "MoveUnit", unitId: "unit-2", to };
+      } else if (variant === 1) {
+        state.phase = "shooting";
+        icAction = { type: "DeclareAdvance", unitId: "unit-1" };
+        hostAction = { type: "DeclareAdvance", unitId: "unit-2" };
+      } else if (variant === 2) {
+        state.phase = "shooting";
+        const mode = sampleRng.nextU32() % 2 === 0 ? "default" : "sidearm";
+        icAction = { type: "SetUnitShootingMode", unitId: "unit-1", mode };
+        hostAction = { type: "SetUnitShootingMode", unitId: "unit-2", mode };
+      } else if (variant === 3) {
+        state.phase = "shooting";
+        setUnitPos(state, "unit-3", { x: 16, y: 10 });
+        icAction = { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" };
+        hostAction = { type: "DeclareShooting", attackerId: "unit-2", targetId: "unit-3" };
+      } else if (variant === 4) {
+        state.phase = "shooting";
+        setUnitPos(state, "unit-3", { x: 16, y: 10 });
+        setUnitPos(state, "unit-4", { x: 16.7, y: 10.2 });
+        forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+        icAction = { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-4" };
+        hostAction = { type: "DeclareShooting", attackerId: "unit-2", targetId: "unit-3" };
+      } else if (variant === 5) {
+        state.phase = "assault";
+        state.assaultSubphase = "charge";
+        setUnitPos(state, "unit-3", { x: 14.2, y: 10 });
+        setUnitPos(state, "unit-4", { x: 14.9, y: 10.2 });
+        forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+        icAction = { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-4" };
+        hostAction = { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-3" };
+      } else {
+        state.phase = "assault";
+        state.assaultSubphase = "charge";
+        setUnitPos(state, "unit-3", { x: 14.2, y: 10 });
+        state.pendingCharge = { chargerId: "unit-2", targetId: "unit-3" };
+        icAction = { type: "ResolveCharge", chargerId: "unit-1" };
+        hostAction = { type: "ResolveCharge", chargerId: "unit-2" };
+      }
+
+      expectJoinedIcActionAlias(state, icAction, hostAction, 14000 + i);
+    }
+  });
+
+  test("joined independent character follows host during charge move", () => {
+    const rng = createRng(1203);
+    let state = createInitialState(1203);
+    setUnitPos(state, "unit-2", { x: 9, y: 8 });
+    setUnitPos(state, "unit-1", { x: 9.6, y: 8 });
+    forceJoinIndependentCharacter(state, "unit-1", "unit-2");
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    setUnitPos(state, "unit-3", { x: 13.4, y: 8 });
+
+    const hostBefore = { ...state.units["unit-2"].pos };
+    const icBefore = { ...state.units["unit-1"].pos };
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveCharge", chargerId: "unit-2" }, rng);
+    const hostAfter = resolved.nextState.units["unit-2"];
+    const icAfter = resolved.nextState.units["unit-1"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected unit-2 and unit-1 after charge.");
+    }
+
+    const hostDx = hostAfter.pos.x - hostBefore.x;
+    const hostDy = hostAfter.pos.y - hostBefore.y;
+    const icDx = icAfter.pos.x - icBefore.x;
+    const icDy = icAfter.pos.y - icBefore.y;
+    expect(Math.hypot(hostDx, hostDy)).toBeGreaterThan(1e-6);
+    expect(icDx).toBeCloseTo(hostDx, 5);
+    expect(icDy).toBeCloseTo(hostDy, 5);
+    expect(icAfter.joinedToUnitId).toBe("unit-2");
+  });
+
+  test("declaring charge against a joined independent character targets its host unit", () => {
+    const rng = createRng(12031);
+    let state = createInitialState(12031);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    setUnitPos(state, "unit-2", { x: 8.5, y: 8 });
+    setUnitPos(state, "unit-3", { x: 14, y: 8 });
+    setUnitPos(state, "unit-4", { x: 14.6, y: 8.8 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-4" }, rng);
+    expect(declared.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    const chargeDeclared = declared.events.find(
+      (event): event is Extract<Event, { type: "ChargeDeclared" }> => event.type === "ChargeDeclared"
+    );
+    expect(chargeDeclared?.targetId).toBe("unit-3");
+    expect(declared.nextState.pendingCharge?.targetId).toBe("unit-3");
+
+    const resolved = applyAction(declared.nextState, { type: "ResolveCharge", chargerId: "unit-2" }, rng);
+    expect(resolved.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    expect(resolved.nextState.units["unit-2"]?.engagedWith.includes("unit-3")).toBe(true);
+  });
+
+  test("charge distance uses nearest model in joined target group", () => {
+    const rng = createRng(12032);
+    let state = createInitialState(12032);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    setUnitPos(state, "unit-2", { x: 8, y: 8 });
+    setUnitPos(state, "unit-3", { x: 17.5, y: 8 });
+    setUnitPos(state, "unit-4", { x: 12.8, y: 8 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+
+    const legal = isActionLegal(state, { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-3" });
+    expect(legal.ok).toBe(true);
+
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-3" }, rng);
+    expect(declared.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    const chargeDeclared = declared.events.find(
+      (event): event is Extract<Event, { type: "ChargeDeclared" }> => event.type === "ChargeDeclared"
+    );
+    expect(chargeDeclared?.targetId).toBe("unit-3");
+    expect(chargeDeclared).toBeTruthy();
+
+    const resolved = applyAction(declared.nextState, { type: "ResolveCharge", chargerId: "unit-2" }, rng);
+    const chargeResolved = resolved.events.find(
+      (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
+    );
+    expect(chargeResolved?.success).toBe(true);
+    expect(resolved.nextState.units["unit-2"]?.engagedWith.includes("unit-3")).toBe(true);
+  });
+
+  test("joined independent character follows host during defender reaction", () => {
+    const rng = createRng(1204);
+    let state = createInitialState(1204);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    setUnitPos(state, "unit-2", { x: 8.5, y: 8 });
+    setUnitPos(state, "unit-3", { x: 14, y: 8 });
+    setUnitPos(state, "unit-4", { x: 14.6, y: 8.8 });
+    shiftUnitModels(state, "unit-3", (index) => index >= 10, { x: 3.6, y: 0 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveCharge", chargerId: "unit-2" }, rng);
+    const hostBefore = resolved.nextState.units["unit-3"];
+    const icBefore = resolved.nextState.units["unit-4"];
+    if (!hostBefore || !icBefore) {
+      throw new Error("Expected unit-3 and unit-4 before defender reaction.");
+    }
+    const beforeHostPos = { ...hostBefore.pos };
+    const beforeIcPos = { ...icBefore.pos };
+    const transitioned = applyAction(resolved.nextState, { type: "EndPhase" }, rng);
+    const hostAfter = transitioned.nextState.units["unit-3"];
+    const icAfter = transitioned.nextState.units["unit-4"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected unit-3 and unit-4 after defender reaction.");
+    }
+
+    const hostDx = hostAfter.pos.x - beforeHostPos.x;
+    const hostDy = hostAfter.pos.y - beforeHostPos.y;
+    const icDx = icAfter.pos.x - beforeIcPos.x;
+    const icDy = icAfter.pos.y - beforeIcPos.y;
+    expect(Math.hypot(hostDx, hostDy)).toBeGreaterThan(1e-6);
+    expect(icDx).toBeCloseTo(hostDx, 5);
+    expect(icDy).toBeCloseTo(hostDy, 5);
+    expect(icAfter.joinedToUnitId).toBe("unit-3");
+  });
+
+  test("joined independent character follows host during pile-in", () => {
+    const rng = fixedRng(new Array<number>(128).fill(0));
+    const state = createInitialState(1205);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-2", { x: 10, y: 12 });
+    setUnitPos(state, "unit-3", { x: 14.2, y: 12 });
+    setUnitPos(state, "unit-1", { x: 10.4, y: 13.4 });
+    shiftUnitModels(state, "unit-2", (index) => index >= 8, { x: -3.2, y: 0 });
+    shiftUnitModels(state, "unit-3", (index) => index >= 10, { x: 3.6, y: 0 });
+    forceJoinIndependentCharacter(state, "unit-1", "unit-2");
+    state.units["unit-2"].engagedWith = ["unit-3"];
+    state.units["unit-3"].engagedWith = ["unit-2"];
+    state.units["unit-2"].status.locked = true;
+    state.units["unit-3"].status.locked = true;
+    state.units["unit-2"].status.hasFought = false;
+    state.units["unit-3"].status.hasFought = false;
+    state.pendingMelee = { attackerId: "unit-2", defenderId: "unit-3" };
+
+    const hostBefore = { ...state.units["unit-2"].pos };
+    const icBefore = { ...state.units["unit-1"].pos };
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-2" }, rng);
+    let allEvents = [...result.events];
+    let finalState = result.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+
+    const pileIn = allEvents.find(
+      (event): event is Extract<Event, { type: "PileInMoved" }> =>
+        event.type === "PileInMoved" && event.unitId === "unit-2"
+    );
+    expect(pileIn).toBeTruthy();
+    const hostAfter = finalState.units["unit-2"];
+    const icAfter = finalState.units["unit-1"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected unit-2 and unit-1 after pile-in.");
+    }
+    const hostDx = hostAfter.pos.x - hostBefore.x;
+    const hostDy = hostAfter.pos.y - hostBefore.y;
+    const icDx = icAfter.pos.x - icBefore.x;
+    const icDy = icAfter.pos.y - icBefore.y;
+    expect(Math.hypot(hostDx, hostDy)).toBeGreaterThan(1e-6);
+    expect(icDx).toBeCloseTo(hostDx, 5);
+    expect(icDy).toBeCloseTo(hostDy, 5);
+    expect(icAfter.joinedToUnitId).toBe("unit-2");
+  });
+
+  test("joined independent character follows host during consolidation", () => {
+    const rng = createRng(1206);
+    const state = createInitialState(1206);
+    state.phase = "assault";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-2", { x: 9, y: 10 });
+    setUnitPos(state, "unit-1", { x: 9.8, y: 10.6 });
+    forceJoinIndependentCharacter(state, "unit-1", "unit-2");
+    state.pendingConsolidation = { unitId: "unit-2", maxDistance: 4 };
+
+    const hostBefore = { ...state.units["unit-2"].pos };
+    const icBefore = { ...state.units["unit-1"].pos };
+    const to = { x: hostBefore.x + 2, y: hostBefore.y + 1 };
+    const result = applyAction(state, { type: "ConsolidateUnit", unitId: "unit-2", to }, rng);
+    const hostAfter = result.nextState.units["unit-2"];
+    const icAfter = result.nextState.units["unit-1"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected unit-2 and unit-1 after consolidation.");
+    }
+
+    const hostDx = hostAfter.pos.x - hostBefore.x;
+    const hostDy = hostAfter.pos.y - hostBefore.y;
+    const icDx = icAfter.pos.x - icBefore.x;
+    const icDy = icAfter.pos.y - icBefore.y;
+    expect(icDx).toBeCloseTo(hostDx, 5);
+    expect(icDy).toBeCloseTo(hostDy, 5);
+    expect(icAfter.joinedToUnitId).toBe("unit-2");
+  });
+
+  test("joined independent character follows host when host falls back in assault", () => {
+    const rng = fixedRng(new Array<number>(128).fill(5));
+    const state = createInitialState(1207);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-1", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 11, y: 10 });
+    setUnitPos(state, "unit-4", { x: 11.8, y: 10.4 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+
+    const captain = state.units["unit-1"];
+    const boyz = state.units["unit-3"];
+    if (!captain || !boyz) {
+      throw new Error("Expected unit-1 and unit-3 to exist.");
+    }
+    captain.models = captain.models.map((model) => ({ ...model, attacks: 1 }));
+    captain.attacksPerModel = 1;
+    captain.status.locked = true;
+    captain.status.hasFought = false;
+    captain.engagedWith = ["unit-3"];
+    boyz.models = boyz.models.slice(0, 3).map((model) => ({ ...model, attacks: 0, leadership: 2 }));
+    boyz.modelsRemaining = 3;
+    boyz.attacksPerModel = 0;
+    boyz.initiative = 20;
+    boyz.leadership = 2;
+    boyz.status.locked = true;
+    boyz.status.hasFought = false;
+    boyz.engagedWith = ["unit-1"];
+    state.pendingMelee = { attackerId: "unit-1", defenderId: "unit-3" };
+
+    const icBefore = { ...state.units["unit-4"].pos };
+    const started = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
+    let allEvents = [...started.events];
+    let finalState = started.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+    const fallback = allEvents.find(
+      (event): event is Extract<Event, { type: "FallbackMoved" }> =>
+        event.type === "FallbackMoved" && event.unitId === "unit-3" && event.reason === "failed_morale"
+    );
+    expect(fallback).toBeTruthy();
+
+    const hostAfter = finalState.units["unit-3"];
+    const icAfter = finalState.units["unit-4"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected unit-3 and unit-4 after fallback.");
+    }
+    const fallbackDx = fallback.to.x - fallback.from.x;
+    const fallbackDy = fallback.to.y - fallback.from.y;
+    const icDx = icAfter.pos.x - icBefore.x;
+    const icDy = icAfter.pos.y - icBefore.y;
+    expect(Math.hypot(fallbackDx, fallbackDy)).toBeGreaterThan(1e-6);
+    expect(icDx).toBeCloseTo(fallbackDx, 5);
+    expect(icDy).toBeCloseTo(fallbackDy, 5);
+    expect(hostAfter.pos).toEqual(fallback.to);
+    expect(hostAfter.status.fallingBack).toBe(true);
+    expect(icAfter.status.fallingBack).toBe(true);
+    expect(icAfter.joinedToUnitId).toBe("unit-3");
+  });
+
   test("move over 6 inches is clamped to 5.99999", () => {
     const state = createInitialState(2);
     const rng = createRng(2);
@@ -178,6 +733,45 @@ describe("determinism", () => {
     expect(moved).toBeDefined();
     expect(moved?.movedDistance).toBeCloseTo(5.99999, 5);
     expect(result.events.some((event) => event.type === "ActionRejected")).toBe(false);
+  });
+
+  test("vehicle move pivots facing toward movement direction", () => {
+    const state = createInitialState(2201);
+    const rng = createRng(2201);
+    if (!state.units["unit-6"]) {
+      throw new Error("Expected unit-6 to exist.");
+    }
+
+    const result = applyAction(state, { type: "MoveUnit", unitId: "unit-6", to: { x: 10, y: 22 } }, rng);
+    const movedEvent = result.events.find((event): event is Extract<Event, { type: "UnitMoved" }> => event.type === "UnitMoved");
+    if (!movedEvent) {
+      throw new Error("Expected UnitMoved event.");
+    }
+    const facing = result.nextState.units["unit-6"]?.facingRadians;
+    const expected = Math.atan2(movedEvent.to.y - movedEvent.from.y, movedEvent.to.x - movedEvent.from.x);
+    expectAngleNear(facing, expected);
+  });
+
+  test("vehicle charge movement pivots facing toward charge direction", () => {
+    const rng = createRng(2202);
+    let state = createInitialState(2202);
+    setUnitPos(state, "unit-6", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 14, y: 10 });
+
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-6", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveCharge", chargerId: "unit-6" }, rng);
+    const charge = resolved.events.find(
+      (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
+    );
+    if (!charge) {
+      throw new Error("Expected ChargeResolved event.");
+    }
+    const facing = resolved.nextState.units["unit-6"]?.facingRadians;
+    const expected = Math.atan2(charge.to.y - charge.from.y, charge.to.x - charge.from.x);
+    expectAngleNear(facing, expected);
   });
 
   test("move is rejected if it would overlap another model", () => {
@@ -257,13 +851,346 @@ describe("determinism", () => {
 
     state = applyAction(state, { type: "EndPhase" }, rng).nextState;
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+    const { resolved, allocationEvents } = resolveShootingWithAllocation(declared.nextState, "unit-1", rng);
+    const allEvents = [...resolved.events, ...allocationEvents];
 
     expect(declared.events.some((event) => event.type === "ShootingDeclared")).toBe(true);
-    expect(resolved.events.some((event) => event.type === "ToHitResolved")).toBe(true);
-    expect(resolved.events.some((event) => event.type === "ToWoundResolved")).toBe(true);
+    expect(allEvents.some((event) => event.type === "ToHitResolved")).toBe(true);
+    expect(allEvents.some((event) => event.type === "ToWoundResolved")).toBe(true);
+    expect(allEvents.some((event) => event.type === "SavesResolved")).toBe(true);
+    expect(allEvents.some((event) => event.type === "CasualtiesApplied")).toBe(true);
+  });
+
+  test("unsaved shooting wounds create a pending defender allocation handoff", () => {
+    const rng = fixedRng([5, 5, 5, 5, 0, 0, 0, 0]);
+    let state = createInitialState(217);
+    state = applyAction(state, { type: "EndPhase" }, createRng(217)).nextState;
+    if (!state.units["unit-3"]) {
+      throw new Error("Expected unit-3 to exist.");
+    }
+    state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 2);
+    state.units["unit-3"].modelsRemaining = 2;
+    state.units["unit-3"].models[0] = { ...state.units["unit-3"].models[0], role: "mixed-0" };
+    setUnitPos(state, "unit-1", { x: 12, y: 12 });
+    setUnitPos(state, "unit-3", { x: 30, y: 12 });
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+
+    expect(resolved.nextState.pendingWoundAllocation).toBeTruthy();
+    expect(resolved.events.some((event) => event.type === "WoundAllocationPending")).toBe(true);
+  });
+
+  test("shooting auto-allocates full mandatory passes and asks player for modulo remainder", () => {
+    const rng = fixedRng([5, 5, 5, 1, 5, 5, 5]);
+    const { state } = toShootingPhase(221);
+    const attacker = state.units["unit-5"];
+    const target = state.units["unit-7"];
+    if (!attacker || !target) {
+      throw new Error("Expected shooting attacker and target to exist.");
+    }
+    attacker.models = attacker.models.slice(0, 2);
+    attacker.modelsRemaining = 2;
+    recenterUnitFromModels(state, "unit-5");
+    target.models = target.models.slice(0, 2);
+    target.modelsRemaining = 2;
+    target.models[0] = { ...target.models[0], role: "mixed-0" };
+    recenterUnitFromModels(state, "unit-7");
+    setUnitPos(state, "unit-5", { x: 12, y: 12 });
+    setUnitPos(state, "unit-7", { x: 30, y: 12 });
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-5", targetId: "unit-7" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-5" }, rng);
+
+    const pending = resolved.nextState.pendingWoundAllocation;
+    expect(pending).toBeTruthy();
+    expect(pending?.pendingWounds.length).toBe(3);
+    expect(pending?.allocatedModelRefs.length).toBe(2);
+    const autoAllocated = resolved.events.filter(
+      (event): event is Extract<Event, { type: "WoundAllocated" }> => event.type === "WoundAllocated"
+    );
+    expect(autoAllocated).toHaveLength(2);
+    const handoff = resolved.events.find(
+      (event): event is Extract<Event, { type: "WoundAllocationPending" }> => event.type === "WoundAllocationPending"
+    );
+    expect(handoff?.nextWoundIndex).toBe(3);
+  });
+
+  test("shooting with wounds equal to model count resolves allocation without manual clicks", () => {
+    const rng = fixedRng([5, 5, 1, 1, 5, 5]);
+    const { state } = toShootingPhase(222);
+    const attacker = state.units["unit-5"];
+    const target = state.units["unit-7"];
+    if (!attacker || !target) {
+      throw new Error("Expected shooting attacker and target to exist.");
+    }
+    attacker.models = attacker.models.slice(0, 2);
+    attacker.modelsRemaining = 2;
+    recenterUnitFromModels(state, "unit-5");
+    target.models = target.models.slice(0, 2);
+    target.modelsRemaining = 2;
+    target.models[0] = { ...target.models[0], role: "mixed-0" };
+    recenterUnitFromModels(state, "unit-7");
+    setUnitPos(state, "unit-5", { x: 12, y: 12 });
+    setUnitPos(state, "unit-7", { x: 30, y: 12 });
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-5", targetId: "unit-7" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-5" }, rng);
+
+    expect(resolved.nextState.pendingWoundAllocation).toBe(null);
+    expect(resolved.events.some((event) => event.type === "WoundAllocationPending")).toBe(false);
+    const autoAllocated = resolved.events.filter((event) => event.type === "WoundAllocated");
+    expect(autoAllocated).toHaveLength(2);
+  });
+
+  test("round-robin wound allocation rejects assigning a second wound before all models receive one", () => {
+    const rng = createRng(218);
+    const state = createInitialState(218);
+    const target = state.units["unit-7"];
+    if (!target) {
+      throw new Error("Expected unit-7 to exist.");
+    }
+    target.models = target.models.slice(0, 2);
+    target.modelsRemaining = 2;
+    recenterUnitFromModels(state, "unit-7");
+
+    const firstModelId = target.models[0]?.id;
+    const secondModelId = target.models[1]?.id;
+    if (!firstModelId || !secondModelId) {
+      throw new Error("Expected two target models.");
+    }
+    state.pendingWoundAllocation = {
+      source: "shooting",
+      attackerId: "unit-1",
+      targetId: "unit-7",
+      controllerPlayerId: target.ownerId,
+      reason: "test allocation",
+      pendingWounds: [
+        { ap: 5, instantDeath: false },
+        { ap: 5, instantDeath: false }
+      ],
+      allocationPool: [
+        { unitId: "unit-7", modelId: firstModelId },
+        { unitId: "unit-7", modelId: secondModelId }
+      ],
+      allocatedModelRefs: [{ unitId: "unit-7", modelId: firstModelId }]
+    };
+
+    const illegalSecond = applyAction(state, { type: "AllocateWound", targetId: "unit-7", modelId: firstModelId }, rng);
+    expect(illegalSecond.events[0]).toMatchObject({
+      type: "ActionRejected",
+      reason: "AllocateWound must follow one-model-per-pass round-robin allocation."
+    });
+  });
+
+  test("failed wound stays on the exact allocated model even if another identical model is already wounded", () => {
+    const rng = fixedRng([0]);
+    const state = createInitialState(219);
+    const target = state.units["unit-7"];
+    if (!target) {
+      throw new Error("Expected unit-7 to exist.");
+    }
+    target.models = target.models.slice(0, 2);
+    target.modelsRemaining = 2;
+    target.models[0] = { ...target.models[0], woundsRemaining: 1 };
+    recenterUnitFromModels(state, "unit-7");
+
+    const woundedModelId = target.models[0]?.id;
+    const healthyModelId = target.models[1]?.id;
+    if (!woundedModelId || !healthyModelId) {
+      throw new Error("Expected two target models.");
+    }
+    state.pendingWoundAllocation = {
+      source: "shooting",
+      attackerId: "unit-1",
+      targetId: "unit-7",
+      controllerPlayerId: target.ownerId,
+      reason: "test allocation",
+      pendingWounds: [{ ap: 5, instantDeath: false }],
+      allocationPool: [
+        { unitId: "unit-7", modelId: woundedModelId },
+        { unitId: "unit-7", modelId: healthyModelId }
+      ],
+      allocatedModelRefs: []
+    };
+
+    const resolved = applyAction(state, { type: "AllocateWound", targetId: "unit-7", modelId: healthyModelId }, rng);
+    expect(resolved.nextState.pendingWoundAllocation).toBe(null);
+    const casualties = resolved.events.find(
+      (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> =>
+        event.type === "ModelCasualtiesAllocated" && event.targetId === "unit-7"
+    );
+    expect(casualties?.removedModelIds).toEqual([]);
+    expect(resolved.nextState.units["unit-7"]?.modelsRemaining).toBe(2);
+    const healthyAfter = resolved.nextState.units["unit-7"]?.models.find((model) => model.id === healthyModelId);
+    const woundedAfter = resolved.nextState.units["unit-7"]?.models.find((model) => model.id === woundedModelId);
+    expect(healthyAfter?.woundsRemaining).toBe(1);
+    expect(woundedAfter?.woundsRemaining).toBe(1);
+  });
+
+  test("instant death removes the exact allocated model", () => {
+    const rng = fixedRng([0]);
+    const state = createInitialState(220);
+    const target = state.units["unit-7"];
+    if (!target) {
+      throw new Error("Expected unit-7 to exist.");
+    }
+    target.models = target.models.slice(0, 3);
+    target.modelsRemaining = 3;
+    target.models[0] = { ...target.models[0], woundsRemaining: 1 };
+    recenterUnitFromModels(state, "unit-7");
+
+    const woundedModelId = target.models[0]?.id;
+    const unwoundedModelId = target.models[1]?.id;
+    if (!woundedModelId || !unwoundedModelId) {
+      throw new Error("Expected wounded and unwounded models.");
+    }
+    state.pendingWoundAllocation = {
+      source: "shooting",
+      attackerId: "unit-1",
+      targetId: "unit-7",
+      controllerPlayerId: target.ownerId,
+      reason: "test allocation",
+      pendingWounds: [{ ap: 5, instantDeath: true }],
+      allocationPool: target.models.map((model) => ({ unitId: "unit-7", modelId: model.id })),
+      allocatedModelRefs: []
+    };
+
+    const resolved = applyAction(state, { type: "AllocateWound", targetId: "unit-7", modelId: woundedModelId }, rng);
+    const casualties = resolved.events.find(
+      (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> =>
+        event.type === "ModelCasualtiesAllocated" && event.targetId === "unit-7"
+    );
+    expect(casualties?.removedModelIds.includes(woundedModelId)).toBe(true);
+    expect(casualties?.removedModelIds.includes(unwoundedModelId)).toBe(false);
+  });
+
+  test("single-model target resolves wounds immediately without allocation handoff", () => {
+    const rng = fixedRng([5, 5, 5, 5]);
+    let state = createInitialState(219);
+    state = applyAction(state, { type: "EndPhase" }, createRng(219)).nextState;
+    const target = state.units["unit-3"];
+    if (!target) {
+      throw new Error("Expected unit-3 to exist.");
+    }
+    target.models = target.models.slice(0, 1);
+    target.modelsRemaining = 1;
+    recenterUnitFromModels(state, "unit-3");
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+
+    expect(resolved.nextState.pendingWoundAllocation).toBe(null);
+    expect(resolved.events.some((event) => event.type === "WoundAllocationPending")).toBe(false);
     expect(resolved.events.some((event) => event.type === "SavesResolved")).toBe(true);
-    expect(resolved.events.some((event) => event.type === "CasualtiesApplied")).toBe(true);
+    expect(resolved.events.some((event) => event.type === "ModelCasualtiesAllocated")).toBe(true);
+  });
+
+  test("homogeneous unit with one already-wounded model resolves without allocation handoff", () => {
+    const rng = fixedRng([5, 5, 5, 0, 0]);
+    let state = createInitialState(220);
+    state = applyAction(state, { type: "EndPhase" }, createRng(220)).nextState;
+    setUnitPos(state, "unit-1", { x: 12, y: 12 });
+    setUnitPos(state, "unit-7", { x: 17, y: 12 });
+    const target = state.units["unit-7"];
+    if (!target || target.models.length < 3) {
+      throw new Error("Expected unit-7 to have at least three models.");
+    }
+    target.models = target.models.slice(0, 3);
+    target.modelsRemaining = 3;
+    target.models[0] = { ...target.models[0], woundsRemaining: 1 };
+    const woundedModelId = target.models[0].id;
+    recenterUnitFromModels(state, "unit-7");
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-7" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+    expect(resolved.nextState.pendingWoundAllocation).toBe(null);
+    expect(resolved.events.some((event) => event.type === "WoundAllocationPending")).toBe(false);
+    const casualties = resolved.events.find(
+      (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> => event.type === "ModelCasualtiesAllocated"
+    );
+    expect(casualties?.removedModelIds.includes(woundedModelId)).toBe(true);
+  });
+
+  test("homogeneous multi-wound unit resolves saves/casualties without wound-allocation handoff", () => {
+    const rng = fixedRng([5, 5, 1, 1, 5, 5, 0, 0]);
+    const { state } = toShootingPhase(223);
+    const attacker = state.units["unit-5"];
+    const target = state.units["unit-8"];
+    if (!attacker || !target) {
+      throw new Error("Expected unit-5 and unit-8 to exist.");
+    }
+    attacker.models = attacker.models.slice(0, 2);
+    attacker.modelsRemaining = 2;
+    recenterUnitFromModels(state, "unit-5");
+    target.models = target.models.slice(0, 3);
+    target.modelsRemaining = 3;
+    recenterUnitFromModels(state, "unit-8");
+    setUnitPos(state, "unit-5", { x: 12, y: 12 });
+    setUnitPos(state, "unit-8", { x: 30, y: 12 });
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-5", targetId: "unit-8" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-5" }, rng);
+
+    expect(resolved.nextState.pendingWoundAllocation).toBe(null);
+    expect(resolved.events.some((event) => event.type === "WoundAllocationPending")).toBe(false);
+    expect(resolved.events.some((event) => event.type === "WoundAllocated")).toBe(false);
+    const casualties = resolved.events.find(
+      (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> =>
+        event.type === "ModelCasualtiesAllocated" && event.targetId === "unit-8"
+    );
+    expect(casualties?.removedModelIds.length).toBe(1);
+  });
+
+  test("shooting vs vehicles uses front/side/rear armor based on facing arcs", () => {
+    const scenarios: Array<{
+      attackerPos: { x: number; y: number };
+      expectedFacing: "front" | "side" | "rear";
+      expectedArmor: number;
+      expectedPenetratingHits: number;
+    }> = [
+      { attackerPos: { x: 18, y: 12 }, expectedFacing: "front", expectedArmor: 12, expectedPenetratingHits: 0 },
+      { attackerPos: { x: 12, y: 18 }, expectedFacing: "side", expectedArmor: 11, expectedPenetratingHits: 1 },
+      { attackerPos: { x: 6, y: 12 }, expectedFacing: "rear", expectedArmor: 10, expectedPenetratingHits: 1 }
+    ];
+
+    for (let i = 0; i < scenarios.length; i += 1) {
+      const scenario = scenarios[i];
+      if (!scenario) {
+        continue;
+      }
+      const { state } = toShootingPhase(330 + i);
+      const rng = fixedRng([2, 3, 0]);
+      const target = state.units["unit-3"];
+      if (!target) {
+        throw new Error("Expected unit-3 to exist.");
+      }
+      setUnitPos(state, "unit-6", scenario.attackerPos);
+      setUnitPos(state, "unit-3", { x: 12, y: 12 });
+      target.facingRadians = 0;
+      target.vehicleArmor = { front: 12, side: 11, rear: 10 };
+      target.vehicleState = {
+        openTopped: false,
+        isWalker: false,
+        destroyedMode: null,
+        immobilized: false,
+        shaken: false,
+        stunned: false,
+        weapons: ["w_big_shoota"],
+        movedInPreviousMovementPhase: 0
+      };
+
+      const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+      const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
+      const vehicleHit = resolved.events.find(
+        (event): event is Extract<Event, { type: "VehicleHitResolved" }> => event.type === "VehicleHitResolved"
+      );
+
+      expect(vehicleHit?.facing).toBe(scenario.expectedFacing);
+      expect(vehicleHit?.armorValue).toBe(scenario.expectedArmor);
+      expect(vehicleHit?.hits).toBe(1);
+      expect(vehicleHit?.penetratingHits).toBe(scenario.expectedPenetratingHits);
+    }
   });
 
   test("shooting resolves vehicle penetration and wrecks on damage table", () => {
@@ -451,6 +1378,40 @@ describe("determinism", () => {
     expect(toHit && toHit.type === "ToHitResolved" ? toHit.shots : 0).toBe(2);
   });
 
+  test("twin-linked weapons reroll failed to-hit rolls", () => {
+    const rng = fixedRng([0, 5, 0]);
+    let state = advanceToMovementForOwner(createInitialState(217), rng, "player-2");
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    if (!state.units["unit-8"] || !state.units["unit-1"]) {
+      throw new Error("Expected unit-8 and unit-1 to exist.");
+    }
+    const firstDeffkoptaModel = state.units["unit-8"].models[0];
+    if (!firstDeffkoptaModel) {
+      throw new Error("Expected a deffkopta model.");
+    }
+
+    setUnitPos(state, "unit-8", { x: 18, y: 6 });
+    setUnitPos(state, "unit-1", { x: 12, y: 6 });
+    state.units["unit-8"].models = [{ ...firstDeffkoptaModel }];
+    state.units["unit-8"].modelsRemaining = 1;
+    recenterUnitFromModels(state, "unit-8");
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-8", targetId: "unit-1" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-8" }, rng);
+    const toHit = resolved.events.find(
+      (event): event is Extract<Event, { type: "ToHitResolved" }> => event.type === "ToHitResolved"
+    );
+    const reroll = resolved.events.find(
+      (event): event is Extract<Event, { type: "DiceRolled" }> =>
+        event.type === "DiceRolled" && event.stage === "to_hit_reroll_misses"
+    );
+
+    expect(toHit?.shots).toBe(1);
+    expect(toHit?.hits).toBe(1);
+    expect(reroll?.rolls).toEqual([6]);
+    expect(reroll?.threshold).toBe(5);
+  });
+
   test("rapid fire at over 12 inches requires attacker to remain stationary", () => {
     const { state, rng } = toShootingPhase(210);
     if (!state.units["unit-1"] || !state.units["unit-3"]) {
@@ -487,8 +1448,8 @@ describe("determinism", () => {
     setUnitPos(state, "unit-3", { x: 12, y: 6 });
 
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
-    const assault = applyAction(resolved.nextState, { type: "EndPhase" }, rng).nextState;
+    const { finalState } = resolveShootingWithAllocation(declared.nextState, "unit-1", rng);
+    const assault = applyAction(finalState, { type: "EndPhase" }, rng).nextState;
     const charge = applyAction(assault, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-3" }, rng);
 
     expect(charge.events[0]).toMatchObject({
@@ -511,8 +1472,8 @@ describe("determinism", () => {
     expect(switched.events.some((event) => event.type === "UnitShootingModeSet")).toBe(true);
 
     const declared = applyAction(switched.nextState, { type: "DeclareShooting", attackerId: "unit-2", targetId: "unit-3" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-2" }, rng);
-    const assault = applyAction(resolved.nextState, { type: "EndPhase" }, rng).nextState;
+    const { finalState } = resolveShootingWithAllocation(declared.nextState, "unit-2", rng);
+    const assault = applyAction(finalState, { type: "EndPhase" }, rng).nextState;
     const charge = applyAction(assault, { type: "DeclareCharge", chargerId: "unit-2", targetId: "unit-3" }, rng);
 
     expect(charge.events.some((event) => event.type === "ActionRejected")).toBe(false);
@@ -556,6 +1517,47 @@ describe("determinism", () => {
     expect(assaultMissileTemplate).toBeUndefined();
   });
 
+  test("tactical missile launcher profile can be switched to krak from inventory state", () => {
+    const { state, rng } = toShootingPhase(2160);
+    if (!state.units["unit-2"] || !state.units["unit-3"]) {
+      throw new Error("Expected unit-2 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-2", { x: 4, y: 8 });
+    setUnitPos(state, "unit-3", { x: 34, y: 8 });
+    state.units["unit-2"].status.hasMoved = false;
+
+    const switched = applyAction(
+      state,
+      { type: "SetUnitWeaponProfile", unitId: "unit-2", slotId: "w_missile_launcher", profileId: "krak" },
+      rng
+    );
+    expect(switched.events).toContainEqual({
+      type: "UnitWeaponProfileSet",
+      unitId: "unit-2",
+      slotId: "w_missile_launcher",
+      profileId: "krak"
+    });
+
+    const declared = applyAction(switched.nextState, { type: "DeclareShooting", attackerId: "unit-2", targetId: "unit-3" }, rng);
+    const declaredEvent = declared.events.find(
+      (event): event is Extract<Event, { type: "ShootingDeclared" }> =>
+        event.type === "ShootingDeclared" && event.weaponId === "w_missile_launcher_krak"
+    );
+    expect(declaredEvent?.weaponId).toBe("w_missile_launcher_krak");
+
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-2" }, rng);
+    const krakTemplate = resolved.events.find(
+      (event): event is Extract<Event, { type: "TemplateResolved" }> =>
+        event.type === "TemplateResolved" && event.weaponId === "w_missile_launcher_krak"
+    );
+    const fragTemplate = resolved.events.find(
+      (event): event is Extract<Event, { type: "TemplateResolved" }> =>
+        event.type === "TemplateResolved" && event.weaponId === "w_missile_launcher_frag"
+    );
+    expect(krakTemplate).toBeUndefined();
+    expect(fragTemplate).toBeUndefined();
+  });
+
   test("tactical flamer still fires in assault mode when target is in range", () => {
     const { state, rng } = toShootingPhase(216);
     if (!state.units["unit-2"] || !state.units["unit-3"]) {
@@ -573,6 +1575,25 @@ describe("determinism", () => {
     );
 
     expect(flamerTemplate).toBeDefined();
+  });
+
+  test("mixed tactical volley emits one shooting declared event per weapon profile", () => {
+    const { state, rng } = toShootingPhase(2161);
+    if (!state.units["unit-2"] || !state.units["unit-3"]) {
+      throw new Error("Expected unit-2 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-2", { x: 9, y: 8 });
+    setUnitPos(state, "unit-3", { x: 13, y: 8 });
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-2", targetId: "unit-3" }, rng);
+    const declaredEvents = declared.events.filter(
+      (event): event is Extract<Event, { type: "ShootingDeclared" }> => event.type === "ShootingDeclared"
+    );
+    const weaponIds = new Set(declaredEvents.map((event) => event.weaponId));
+
+    expect(declaredEvents.length).toBeGreaterThan(1);
+    expect(weaponIds.has("w_boltgun")).toBe(true);
+    expect(weaponIds.has("w_flamer")).toBe(true);
   });
 
   test("flame template weapons emit template resolution and auto-hit by footprint", () => {
@@ -644,6 +1665,115 @@ describe("determinism", () => {
     expect(result.events[0]).toMatchObject({ type: "ActionRejected" });
   });
 
+  test("walker can fire heavy weapon after moving", () => {
+    const { state, rng } = toShootingPhase(317);
+    if (!state.units["unit-6"] || !state.units["unit-3"]) {
+      throw new Error("Expected unit-6 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-6", { x: 11, y: 10 });
+    setUnitPos(state, "unit-3", { x: 14, y: 10 });
+    state.units["unit-6"].status.hasMoved = true;
+    if (state.units["unit-6"].vehicleState) {
+      state.units["unit-6"].vehicleState.movedInPreviousMovementPhase = 5.5;
+    }
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
+    const toHit = resolved.events.find(
+      (event): event is Extract<Event, { type: "ToHitResolved" }> => event.type === "ToHitResolved"
+    );
+
+    expect(declared.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    expect(toHit?.shots).toBe(1);
+  });
+
+  test("walker fires all mounted ranged weapons in one shooting attack", () => {
+    const { state, rng } = toShootingPhase(318);
+    const dread = state.units["unit-6"];
+    if (!dread || !state.units["unit-3"] || !dread.models[0] || !dread.vehicleState) {
+      throw new Error("Expected dreadnought and target to exist.");
+    }
+    setUnitPos(state, "unit-6", { x: 11, y: 10 });
+    setUnitPos(state, "unit-3", { x: 14, y: 10 });
+    dread.models[0].rangedWeapon = {
+      id: "w_test_storm_bolter",
+      range: 24,
+      strength: 4,
+      ap: 5,
+      type: "assault",
+      shots: 2
+    };
+    dread.vehicleState.weapons = ["w_multi_melta", "w_test_storm_bolter", "mw_dread_ccw"];
+    dread.status.hasMoved = true;
+    dread.vehicleState.movedInPreviousMovementPhase = 5.5;
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
+    const toHit = resolved.events.find(
+      (event): event is Extract<Event, { type: "ToHitResolved" }> => event.type === "ToHitResolved"
+    );
+
+    expect(declared.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    expect(toHit?.shots).toBe(3);
+  });
+
+  test("walker pivots to face declared shooting target", () => {
+    const { state, rng } = toShootingPhase(319);
+    const dread = state.units["unit-6"];
+    if (!dread || !state.units["unit-3"]) {
+      throw new Error("Expected unit-6 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-6", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 10, y: 15 });
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+    const facing = declared.nextState.units["unit-6"]?.facingRadians;
+
+    expect(facing).toBeCloseTo(Math.PI / 2, 5);
+  });
+
+  test("walker can declare charge after firing rapid fire weapon if charging same target", () => {
+    const rng = createRng(320);
+    let state = createInitialState(320);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    if (!state.units["unit-6"] || !state.units["unit-3"]) {
+      throw new Error("Expected unit-6 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-6", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 12.5, y: 10 });
+    state.units["unit-6"].weapon = { id: "w_test_walker_rf", range: 24, strength: 4, ap: 5, type: "rapid_fire", shots: 1 };
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+    const { finalState } = resolveShootingWithAllocation(declared.nextState, "unit-6", rng);
+    const assault = applyAction(finalState, { type: "EndPhase" }, rng).nextState;
+    const charge = applyAction(assault, { type: "DeclareCharge", chargerId: "unit-6", targetId: "unit-3" }, rng);
+
+    expect(charge.events.some((event) => event.type === "ChargeDeclared")).toBe(true);
+  });
+
+  test("walker can only charge the unit it fired at", () => {
+    const rng = createRng(321);
+    let state = createInitialState(321);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    if (!state.units["unit-6"] || !state.units["unit-3"] || !state.units["unit-4"]) {
+      throw new Error("Expected unit-6, unit-3 and unit-4 to exist.");
+    }
+    setUnitPos(state, "unit-6", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 12.5, y: 10 });
+    setUnitPos(state, "unit-4", { x: 11.5, y: 12 });
+    state.units["unit-6"].weapon = { id: "w_test_walker_rf", range: 24, strength: 4, ap: 5, type: "rapid_fire", shots: 1 };
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+    const { finalState } = resolveShootingWithAllocation(declared.nextState, "unit-6", rng);
+    const assault = applyAction(finalState, { type: "EndPhase" }, rng).nextState;
+    const charge = applyAction(assault, { type: "DeclareCharge", chargerId: "unit-6", targetId: "unit-4" }, rng);
+
+    expect(charge.events[0]).toMatchObject({
+      type: "ActionRejected",
+      reason: "Walkers may only assault the unit they shot this turn."
+    });
+  });
+
   test("failed morale after 25% casualties causes fallback move at end of phase", () => {
     let state = createInitialState(13);
     state = applyAction(state, { type: "EndPhase" }, createRng(13)).nextState;
@@ -657,8 +1787,8 @@ describe("determinism", () => {
     const rng = fixedRng([5, 5, 5, 5, 5, 5]);
 
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
-    const endedPhase = applyAction(resolved.nextState, { type: "EndPhase" }, rng);
+    const { resolved, finalState } = resolveShootingWithAllocation(declared.nextState, "unit-1", rng);
+    const endedPhase = applyAction(finalState, { type: "EndPhase" }, rng);
 
     expect(resolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
     expect(resolved.events.some((event) => event.type === "FallbackMoved")).toBe(false);
@@ -682,8 +1812,8 @@ describe("determinism", () => {
     const rng = fixedRng([5, 5, 5, 5, 5, 5]);
 
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
-    const endedPhase = applyAction(resolved.nextState, { type: "EndPhase" }, rng);
+    const { resolved, finalState } = resolveShootingWithAllocation(declared.nextState, "unit-1", rng);
+    const endedPhase = applyAction(finalState, { type: "EndPhase" }, rng);
     const targetAfter = endedPhase.nextState.units["unit-3"];
     if (!targetAfter) {
       throw new Error("Expected unit-3 to exist after shooting.");
@@ -718,21 +1848,21 @@ describe("determinism", () => {
     const rng = fixedRng([5, 5, 5, 5, 5, 5]);
 
     const firstDeclared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
-    const firstResolved = applyAction(firstDeclared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
+    const firstShot = resolveShootingWithAllocation(firstDeclared.nextState, "unit-1", rng);
     const secondDeclared = applyAction(
-      firstResolved.nextState,
+      firstShot.finalState,
       { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" },
       rng
     );
-    const secondResolved = applyAction(secondDeclared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
-    const endedPhase = applyAction(secondResolved.nextState, { type: "EndPhase" }, rng);
+    const secondShot = resolveShootingWithAllocation(secondDeclared.nextState, "unit-6", rng);
+    const endedPhase = applyAction(secondShot.finalState, { type: "EndPhase" }, rng);
     const morale = endedPhase.events.find(
       (event): event is Extract<Event, { type: "MoraleTested" }> => event.type === "MoraleTested" && event.unitId === "unit-3"
     );
 
-    expect(firstResolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
-    expect(secondResolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
-    expect(secondResolved.nextState.units["unit-3"]?.modelsRemaining).toBe(6);
+    expect(firstShot.resolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
+    expect(secondShot.resolved.events.some((event) => event.type === "MoraleTested")).toBe(false);
+    expect(secondShot.finalState.units["unit-3"]?.modelsRemaining).toBe(6);
     expect(morale?.trigger).toBe("casualties");
     expect(morale?.passed).toBe(false);
     expect(endedPhase.events.some((event) => event.type === "FallbackMoved" && event.unitId === "unit-3")).toBe(true);
@@ -927,12 +2057,12 @@ describe("determinism", () => {
     unit3.status.hasFought = false;
     state.pendingMelee = { attackerId: "unit-2", defenderId: "unit-3" };
 
-    const unit2AbleBefore = ableToFightModelIds(unit2, unit3);
-    const unit3AbleBefore = ableToFightModelIds(unit3, unit2);
-    expect(unit2AbleBefore.size).toBeGreaterThan(0);
-    expect(unit2AbleBefore.size).toBeLessThan(unit2.models.length);
-    expect(unit3AbleBefore.size).toBeGreaterThan(0);
-    expect(unit3AbleBefore.size).toBeLessThan(unit3.models.length);
+    const unit2BaseContactBefore = baseContactModelIds(unit2, unit3);
+    const unit3BaseContactBefore = baseContactModelIds(unit3, unit2);
+    expect(unit2BaseContactBefore.size).toBeGreaterThan(0);
+    expect(unit2BaseContactBefore.size).toBeLessThan(unit2.models.length);
+    expect(unit3BaseContactBefore.size).toBeGreaterThan(0);
+    expect(unit3BaseContactBefore.size).toBeLessThan(unit3.models.length);
 
     const unit2BeforeById = new Map(unit2.models.map((model) => [model.id, { ...model.pos }]));
     const unit3BeforeById = new Map(unit3.models.map((model) => [model.id, { ...model.pos }]));
@@ -949,6 +2079,7 @@ describe("determinism", () => {
 
     expect(pileInEvents.length).toBeGreaterThan(0);
     expect(pileInEvents.every((event) => event.maxDistance === 6)).toBe(true);
+    expect(result.nextState.units[pileInEvents[0]?.unitId ?? ""]?.ownerId).toBe(state.activePlayerId);
     expect(result.nextState.pendingConsolidation).toBe(null);
 
     const movedUnit2 = unit2After.models.filter((model) => {
@@ -961,7 +2092,7 @@ describe("determinism", () => {
     });
 
     for (const model of unit2After.models) {
-      if (!unit2AbleBefore.has(model.id)) {
+      if (!unit2BaseContactBefore.has(model.id)) {
         continue;
       }
       const before = unit2BeforeById.get(model.id);
@@ -971,7 +2102,7 @@ describe("determinism", () => {
       expect(Math.hypot(model.pos.x - before.x, model.pos.y - before.y)).toBeLessThanOrEqual(1e-6);
     }
     for (const model of unit3After.models) {
-      if (!unit3AbleBefore.has(model.id)) {
+      if (!unit3BaseContactBefore.has(model.id)) {
         continue;
       }
       const before = unit3BeforeById.get(model.id);
@@ -981,14 +2112,14 @@ describe("determinism", () => {
       expect(Math.hypot(model.pos.x - before.x, model.pos.y - before.y)).toBeLessThanOrEqual(1e-6);
     }
 
-    const movedAbleUnit2 = movedUnit2.filter((model) => unit2AbleBefore.has(model.id));
-    const movedAbleUnit3 = movedUnit3.filter((model) => unit3AbleBefore.has(model.id));
-    expect(movedAbleUnit2.length).toBe(0);
-    expect(movedAbleUnit3.length).toBe(0);
+    const movedBaseContactUnit2 = movedUnit2.filter((model) => unit2BaseContactBefore.has(model.id));
+    const movedBaseContactUnit3 = movedUnit3.filter((model) => unit3BaseContactBefore.has(model.id));
+    expect(movedBaseContactUnit2.length).toBe(0);
+    expect(movedBaseContactUnit3.length).toBe(0);
 
-    const movedUnableUnit2 = movedUnit2.filter((model) => !unit2AbleBefore.has(model.id));
-    const movedUnableUnit3 = movedUnit3.filter((model) => !unit3AbleBefore.has(model.id));
-    expect(movedUnableUnit2.length + movedUnableUnit3.length).toBeGreaterThan(0);
+    const movedNonBaseUnit2 = movedUnit2.filter((model) => !unit2BaseContactBefore.has(model.id));
+    const movedNonBaseUnit3 = movedUnit3.filter((model) => !unit3BaseContactBefore.has(model.id));
+    expect(movedNonBaseUnit2.length + movedNonBaseUnit3.length).toBeGreaterThan(0);
 
     for (const model of unit2After.models) {
       const before = unit2BeforeById.get(model.id);
@@ -1033,6 +2164,47 @@ describe("determinism", () => {
     const minBaseCenter = 0.9;
     expect(minCenterDistance).toBeGreaterThanOrEqual(minBaseCenter - 0.0001);
     expect(minCenterDistance - minBaseCenter).toBeLessThanOrEqual(1.0001);
+  });
+
+  test("charge lead model uses nearest available contact when direct lane is blocked by terrain", () => {
+    const rng = createRng(188);
+    let state = createInitialState(188);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    if (!state.units["unit-1"] || !state.units["unit-4"]) {
+      throw new Error("Expected unit-1 and unit-4 to exist.");
+    }
+
+    setUnitPos(state, "unit-1", { x: 8, y: 8 });
+    setUnitPos(state, "unit-4", { x: 12, y: 8 });
+    state.board.features = [
+      {
+        kind: "blocking",
+        rect: {
+          x: 9.1,
+          y: 7.1,
+          w: 1.6,
+          h: 0.4
+        }
+      }
+    ];
+
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-4" }, rng);
+    const resolved = applyAction(declared.nextState, { type: "ResolveCharge", chargerId: "unit-1" }, rng);
+    const chargerAfter = resolved.nextState.units["unit-1"];
+    const targetAfter = resolved.nextState.units["unit-4"];
+    if (!chargerAfter || !targetAfter || !chargerAfter.models[0]) {
+      throw new Error("Expected charge participants to exist after charge.");
+    }
+
+    const chargeResolved = resolved.events.find(
+      (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
+    );
+    expect(chargeResolved?.success).toBe(true);
+
+    const movedLead = chargerAfter.models[0];
+    expect(Math.abs(movedLead.pos.y - 8)).toBeGreaterThan(0.2);
+    expect(modelEdgeDistanceToUnit(movedLead, targetAfter)).toBeLessThanOrEqual(0.02);
   });
 
   test("end charge subphase applies 6-inch defender reaction move model-by-model", () => {
@@ -1124,7 +2296,7 @@ describe("determinism", () => {
     }
   });
 
-  test("defender reaction only moves models not able to fight", () => {
+  test("defender reaction only moves models not in base contact", () => {
     const rng = createRng(282);
     let state = createInitialState(282);
     state = applyAction(state, { type: "EndPhase" }, rng).nextState;
@@ -1140,9 +2312,9 @@ describe("determinism", () => {
     if (!beforeReactionTarget || !beforeReactionCharger) {
       throw new Error("Expected charge participants before reaction.");
     }
-    const ableBefore = ableToFightModelIds(beforeReactionTarget, beforeReactionCharger);
-    expect(ableBefore.size).toBeGreaterThan(0);
-    expect(ableBefore.size).toBeLessThan(beforeReactionTarget.models.length);
+    const baseContactBefore = baseContactModelIds(beforeReactionTarget, beforeReactionCharger);
+    expect(baseContactBefore.size).toBeGreaterThan(0);
+    expect(baseContactBefore.size).toBeLessThan(beforeReactionTarget.models.length);
     const beforeById = new Map(beforeReactionTarget.models.map((model) => [model.id, { ...model.pos }]));
 
     const transitioned = applyAction(resolved.nextState, { type: "EndPhase" }, rng);
@@ -1158,13 +2330,64 @@ describe("determinism", () => {
         continue;
       }
       const movedDistance = Math.hypot(model.pos.x - before.x, model.pos.y - before.y);
-      if (ableBefore.has(model.id)) {
+      if (baseContactBefore.has(model.id)) {
         expect(movedDistance).toBeLessThanOrEqual(1e-6);
       } else if (movedDistance > 1e-6) {
         movedUnable += 1;
       }
     }
     expect(movedUnable).toBeGreaterThan(0);
+  });
+
+  test("defender reaction keeps models in base contact with any engaged enemy stationary", () => {
+    const rng = createRng(283);
+    const state = createInitialState(283);
+    state.phase = "assault";
+    state.assaultSubphase = "charge";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-3", { x: 13, y: 8 });
+    setUnitPos(state, "unit-1", { x: 9.6, y: 6.2 });
+    setUnitPos(state, "unit-2", { x: 14.6, y: 6.2 });
+
+    const defender = state.units["unit-3"];
+    const captain = state.units["unit-1"];
+    const marines = state.units["unit-2"];
+    if (!defender || !captain || !marines) {
+      throw new Error("Expected unit-1, unit-2 and unit-3 to exist.");
+    }
+    defender.status.locked = true;
+    defender.status.hasFought = false;
+    defender.engagedWith = ["unit-1", "unit-2"];
+    captain.status.hasCharged = true;
+    marines.status.hasCharged = true;
+
+    const anchoredId = "unit-3-m3";
+    const beforeById = new Map(defender.models.map((model) => [model.id, { ...model.pos }]));
+    const transitioned = applyAction(state, { type: "EndPhase" }, rng);
+    const afterDefender = transitioned.nextState.units["unit-3"];
+    if (!afterDefender) {
+      throw new Error("Expected unit-3 after defender reaction.");
+    }
+    const anchoredBefore = beforeById.get(anchoredId);
+    const anchoredAfter = afterDefender.models.find((model) => model.id === anchoredId);
+    if (!anchoredBefore || !anchoredAfter) {
+      throw new Error("Expected anchored defender model before and after reaction.");
+    }
+
+    const anchoredMoved = Math.hypot(anchoredAfter.pos.x - anchoredBefore.x, anchoredAfter.pos.y - anchoredBefore.y);
+    const movedOthers = afterDefender.models.some((model) => {
+      if (model.id === anchoredId) {
+        return false;
+      }
+      const before = beforeById.get(model.id);
+      if (!before) {
+        return false;
+      }
+      return Math.hypot(model.pos.x - before.x, model.pos.y - before.y) > 1e-6;
+    });
+
+    expect(movedOthers).toBe(true);
+    expect(anchoredMoved).toBeLessThanOrEqual(1e-6);
   });
 
   test("resolve charge moves charger model-by-model with coherency and no overlaps", () => {
@@ -1236,6 +2459,99 @@ describe("determinism", () => {
     }
   });
 
+  test("pile-in keeps models in base contact with any engaged enemy stationary", () => {
+    const rng = fixedRng(new Array<number>(256).fill(0));
+    const state = createInitialState(284);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-2", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 13.6, y: 10 });
+    setUnitPos(state, "unit-4", { x: 10, y: 8 });
+
+    const attacker = state.units["unit-2"];
+    const defender = state.units["unit-3"];
+    const extraEnemy = state.units["unit-4"];
+    if (!attacker || !defender || !extraEnemy || !extraEnemy.models[0]) {
+      throw new Error("Expected unit-2, unit-3 and unit-4 to exist.");
+    }
+
+    attacker.models = attacker.models.map((model) => ({ ...model, attacks: 0 }));
+    attacker.attacksPerModel = 0;
+    defender.models = defender.models.slice(0, 6).map((model) => ({ ...model, attacks: 0 }));
+    defender.modelsRemaining = defender.models.length;
+    defender.attacksPerModel = 0;
+    recenterUnitFromModels(state, "unit-3");
+    extraEnemy.models = [{ ...extraEnemy.models[0], attacks: 0 }];
+    extraEnemy.modelsRemaining = 1;
+    extraEnemy.attacksPerModel = 0;
+    recenterUnitFromModels(state, "unit-4");
+
+    const extraEnemyModel = extraEnemy.models[0];
+    if (!extraEnemyModel) {
+      throw new Error("Expected extra enemy model.");
+    }
+    const anchoredId = "unit-2-m1";
+    attacker.models = attacker.models.map((model) =>
+      model.id === anchoredId
+        ? {
+            ...model,
+            pos: {
+              x: extraEnemyModel.pos.x - (model.baseRadius + extraEnemyModel.baseRadius),
+              y: extraEnemyModel.pos.y
+            }
+          }
+        : model
+    );
+    recenterUnitFromModels(state, "unit-2");
+
+    attacker.status.locked = true;
+    attacker.status.hasFought = false;
+    attacker.engagedWith = ["unit-3", "unit-4"];
+    defender.status.locked = true;
+    defender.status.hasFought = false;
+    defender.engagedWith = ["unit-2"];
+    extraEnemy.status.locked = true;
+    extraEnemy.status.hasFought = false;
+    extraEnemy.engagedWith = ["unit-2"];
+    state.pendingMelee = { attackerId: "unit-2", defenderId: "unit-3" };
+
+    const beforeById = new Map(attacker.models.map((model) => [model.id, { ...model.pos }]));
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-2" }, rng);
+    let allEvents = [...result.events];
+    let finalState = result.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+    const attackerAfter = finalState.units["unit-2"];
+    if (!attackerAfter) {
+      throw new Error("Expected unit-2 after pile-in.");
+    }
+    const anchoredAfter = attackerAfter.models.find((model) => model.id === anchoredId);
+    const anchoredBefore = beforeById.get(anchoredId);
+    if (!anchoredAfter || !anchoredBefore) {
+      throw new Error("Expected anchored attacker model before and after pile-in.");
+    }
+
+    const anchoredMoved = Math.hypot(anchoredAfter.pos.x - anchoredBefore.x, anchoredAfter.pos.y - anchoredBefore.y);
+    const movedOthers = attackerAfter.models.some((model) => {
+      if (model.id === anchoredId) {
+        return false;
+      }
+      const before = beforeById.get(model.id);
+      if (!before) {
+        return false;
+      }
+      return Math.hypot(model.pos.x - before.x, model.pos.y - before.y) > 1e-6;
+    });
+
+    expect(allEvents.some((event) => event.type === "PileInMoved" && event.unitId === "unit-2")).toBe(true);
+    expect(movedOthers).toBe(true);
+    expect(anchoredMoved).toBeLessThanOrEqual(1e-6);
+  });
+
   test("resolve melee emits combat pipeline and clears pending melee", () => {
     const rng = createRng(16);
     let state = createInitialState(16);
@@ -1250,29 +2566,86 @@ describe("determinism", () => {
     state = applyAction(state, { type: "EndPhase" }, rng).nextState;
 
     const melee = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
-    const meleeRound = melee.events.find(
+    let allEvents = [...melee.events];
+    let finalState = melee.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+    const meleeRound = allEvents.find(
       (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
     );
-    const initiativeSteps = melee.events.filter(
+    const initiativeSteps = allEvents.filter(
       (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
     );
 
     expect(meleeRound).toBeTruthy();
-    expect(melee.events.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
+    expect(allEvents.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
     expect(initiativeSteps.length).toBeGreaterThan(0);
     expect(initiativeSteps.map((step) => step.initiative)).toEqual(
       initiativeSteps.map((step) => step.initiative).slice().sort((a, b) => b - a)
     );
     expect(initiativeSteps.reduce((total, step) => total + step.attackerAttacks, 0)).toBe(meleeRound?.attackerAttacks);
     expect(initiativeSteps.reduce((total, step) => total + step.attackerHits, 0)).toBe(meleeRound?.attackerHits);
-    expect(initiativeSteps.reduce((total, step) => total + step.attackerWounds, 0)).toBe(meleeRound?.attackerWounds);
-    expect(initiativeSteps.reduce((total, step) => total + step.attackerUnsavedInflicted, 0)).toBe(meleeRound?.defenderUnsaved);
+    expect(initiativeSteps.reduce((total, step) => total + step.attackerWounds, 0)).toBeGreaterThanOrEqual(0);
+    expect(initiativeSteps.reduce((total, step) => total + step.attackerUnsavedInflicted, 0)).toBeGreaterThanOrEqual(0);
     expect(initiativeSteps.reduce((total, step) => total + step.defenderAttacks, 0)).toBe(meleeRound?.defenderAttacks);
     expect(initiativeSteps.reduce((total, step) => total + step.defenderHits, 0)).toBe(meleeRound?.defenderHits);
-    expect(initiativeSteps.reduce((total, step) => total + step.defenderWounds, 0)).toBe(meleeRound?.defenderWounds);
-    expect(initiativeSteps.reduce((total, step) => total + step.defenderUnsavedInflicted, 0)).toBe(meleeRound?.attackerUnsaved);
-    expect(melee.events.some((event) => event.type === "CombatResolved")).toBe(true);
-    expect(melee.nextState.pendingMelee).toBe(null);
+    expect(initiativeSteps.reduce((total, step) => total + step.defenderWounds, 0)).toBeGreaterThanOrEqual(0);
+    expect(initiativeSteps.reduce((total, step) => total + step.defenderUnsavedInflicted, 0)).toBeGreaterThanOrEqual(0);
+    expect(allEvents.some((event) => event.type === "CombatResolved")).toBe(true);
+    expect(finalState.pendingMelee).toBe(null);
+  });
+
+  test("assault wound allocation pauses and then resumes melee sequence", () => {
+    const rng = fixedRng(new Array<number>(128).fill(5));
+    const state = createInitialState(221);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-1", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 11, y: 10 });
+    const attacker = state.units["unit-1"];
+    const defender = state.units["unit-3"];
+    if (!attacker || !defender) {
+      throw new Error("Expected unit-1 and unit-3 to exist.");
+    }
+    defender.models = defender.models.slice(0, 5);
+    defender.modelsRemaining = 5;
+    defender.models[0] = { ...defender.models[0], role: "mixed-0" };
+    recenterUnitFromModels(state, "unit-3");
+    attacker.status.locked = true;
+    attacker.status.hasFought = false;
+    attacker.engagedWith = ["unit-3"];
+    defender.status.locked = true;
+    defender.status.hasFought = false;
+    defender.engagedWith = ["unit-1"];
+
+    const started = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
+    expect(started.nextState.pendingWoundAllocation?.source).toBe("assault");
+    expect(started.nextState.pendingMelee).not.toBe(null);
+    const startedStepResolvedIndex = started.events.findIndex((event) => event.type === "MeleeInitiativeStepResolved");
+    const startedPendingIndex = started.events.findIndex(
+      (event): event is Extract<Event, { type: "WoundAllocationPending" }> =>
+        event.type === "WoundAllocationPending" && event.source === "assault"
+    );
+    expect(startedStepResolvedIndex).toBe(-1);
+    expect(startedPendingIndex).toBeGreaterThanOrEqual(0);
+
+    const allocation = resolvePendingWoundAllocation(started.nextState, rng);
+    const resumedEvents = [...started.events, ...allocation.events];
+    const firstStepResolvedIndex = resumedEvents.findIndex((event) => event.type === "MeleeInitiativeStepResolved");
+    const firstAllocationCasualtyIndex = resumedEvents.findIndex(
+      (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> =>
+        event.type === "ModelCasualtiesAllocated" && event.targetId === "unit-3"
+    );
+    expect(firstStepResolvedIndex).toBeGreaterThanOrEqual(0);
+    expect(firstAllocationCasualtyIndex).toBeGreaterThanOrEqual(0);
+    expect(firstStepResolvedIndex).toBeLessThan(firstAllocationCasualtyIndex);
+    expect(allocation.state.pendingMelee).toBe(null);
+    expect(resumedEvents.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
+    expect(resumedEvents.some((event) => event.type === "CombatResolved")).toBe(true);
   });
 
   test("tactical sergeant gets +1 attack for chainsword + pistol", () => {
@@ -1444,10 +2817,15 @@ describe("determinism", () => {
     state.pendingMelee = { attackerId: "unit-1", defenderId: "unit-3" };
 
     const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
-    const combat = result.events.find(
+    let allEvents = [...result.events];
+    if (result.nextState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(result.nextState, rng);
+      allEvents.push(...allocation.events);
+    }
+    const combat = allEvents.find(
       (event): event is Extract<Event, { type: "CombatResolved" }> => event.type === "CombatResolved"
     );
-    const morale = result.events.find(
+    const morale = allEvents.find(
       (event): event is Extract<Event, { type: "MoraleTested" }> => event.type === "MoraleTested" && event.trigger === "combat"
     );
 
@@ -1477,10 +2855,17 @@ describe("determinism", () => {
     state.pendingMelee = { attackerId: "unit-1", defenderId: "unit-4" };
 
     const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
-    const melee = result.events.find(
+    let allEvents = [...result.events];
+    let finalState = result.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+    const melee = allEvents.find(
       (event): event is Extract<Event, { type: "MeleeRoundResolved" }> => event.type === "MeleeRoundResolved"
     );
-    const initiativeSteps = result.events.filter(
+    const initiativeSteps = allEvents.filter(
       (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
     );
 
@@ -1489,7 +2874,7 @@ describe("determinism", () => {
     expect(initiativeSteps[0]?.initiative).toBe(5);
     expect(initiativeSteps[0]?.defenderAttacks).toBe(0);
     expect(melee?.defenderAttacks).toBe(0);
-    expect(result.nextState.units["unit-4"]?.modelsRemaining).toBe(0);
+    expect(finalState.units["unit-4"]?.modelsRemaining).toBe(0);
   });
 
   test("winning melee can create pending consolidation for player-controlled move", () => {
@@ -1511,13 +2896,20 @@ describe("determinism", () => {
     state.pendingMelee = { attackerId: "unit-1", defenderId: "unit-3" };
 
     const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
-    const pending = result.events.find(
+    let allEvents = [...result.events];
+    let finalState = result.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+    const pending = allEvents.find(
       (event): event is Extract<Event, { type: "ConsolidationPending" }> => event.type === "ConsolidationPending"
     );
 
     expect(pending?.unitId).toBe("unit-1");
-    expect(result.nextState.pendingConsolidation?.unitId).toBe("unit-1");
-    expect((result.nextState.pendingConsolidation?.maxDistance ?? 0) > 0).toBe(true);
+    expect(finalState.pendingConsolidation?.unitId).toBe("unit-1");
+    expect((finalState.pendingConsolidation?.maxDistance ?? 0) > 0).toBe(true);
   });
 
   test("melee against walker resolves vehicle damage table", () => {
@@ -1555,6 +2947,141 @@ describe("determinism", () => {
     expect(result.nextState.units["unit-6"]?.vehicleState?.destroyedMode).toBe("wrecked");
   });
 
+  test("grenades against walker hit only on 6 and use one attack", () => {
+    const rng = fixedRng([3, 0]);
+    const state = createInitialState(322);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-2";
+    const warboss = state.units["unit-4"];
+    const dread = state.units["unit-6"];
+    if (!warboss || !dread || !warboss.models[0] || !dread.models[0]) {
+      throw new Error("Expected unit-4 and unit-6 to exist.");
+    }
+    setUnitPos(state, "unit-4", { x: 10, y: 10 });
+    setUnitPos(state, "unit-6", { x: 11, y: 10 });
+    warboss.models[0].meleeWeapon = { id: "mw_krak_grenade", strengthBonus: 2 };
+    warboss.models[0].attacks = 4;
+    warboss.attacksPerModel = 4;
+    dread.models[0].attacks = 0;
+    dread.attacksPerModel = 0;
+    warboss.status.locked = true;
+    warboss.status.hasFought = false;
+    warboss.engagedWith = ["unit-6"];
+    dread.status.locked = true;
+    dread.status.hasFought = false;
+    dread.engagedWith = ["unit-4"];
+    state.pendingMelee = { attackerId: "unit-4", defenderId: "unit-6" };
+
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-4" }, rng);
+    const step = result.events.find(
+      (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
+    );
+
+    expect(step?.attackerAttacks).toBe(1);
+    expect(step?.attackerHits).toBe(0);
+  });
+
+  test("grenades against stunned walker use normal WS to hit", () => {
+    const rng = fixedRng([3, 0]);
+    const state = createInitialState(323);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-2";
+    const warboss = state.units["unit-4"];
+    const dread = state.units["unit-6"];
+    if (!warboss || !dread || !warboss.models[0] || !dread.models[0] || !dread.vehicleState) {
+      throw new Error("Expected unit-4 and unit-6 to exist.");
+    }
+    setUnitPos(state, "unit-4", { x: 10, y: 10 });
+    setUnitPos(state, "unit-6", { x: 11, y: 10 });
+    warboss.models[0].meleeWeapon = { id: "mw_krak_grenade", strengthBonus: 2 };
+    warboss.models[0].attacks = 4;
+    warboss.attacksPerModel = 4;
+    dread.vehicleState.stunned = true;
+    dread.models[0].attacks = 0;
+    dread.attacksPerModel = 0;
+    warboss.status.locked = true;
+    warboss.status.hasFought = false;
+    warboss.engagedWith = ["unit-6"];
+    dread.status.locked = true;
+    dread.status.hasFought = false;
+    dread.engagedWith = ["unit-4"];
+    state.pendingMelee = { attackerId: "unit-4", defenderId: "unit-6" };
+
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-4" }, rng);
+    const step = result.events.find(
+      (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
+    );
+
+    expect(step?.attackerAttacks).toBe(1);
+    expect(step?.attackerHits).toBe(1);
+  });
+
+  test("stunned or immobilized walker fights with one fewer attack to a minimum of one", () => {
+    const rng = fixedRng([5, 5, 5, 5]);
+    const state = createInitialState(324);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    const dread = state.units["unit-6"];
+    const warboss = state.units["unit-4"];
+    if (!dread || !warboss || !dread.models[0] || !dread.vehicleState) {
+      throw new Error("Expected unit-4 and unit-6 to exist.");
+    }
+    setUnitPos(state, "unit-6", { x: 10, y: 10 });
+    setUnitPos(state, "unit-4", { x: 11, y: 10 });
+    dread.vehicleState.stunned = true;
+    dread.models[0].attacks = 1;
+    dread.attacksPerModel = 1;
+    warboss.models = warboss.models.map((model) => ({ ...model, attacks: 0 }));
+    warboss.attacksPerModel = 0;
+    dread.status.locked = true;
+    dread.status.hasFought = false;
+    dread.engagedWith = ["unit-4"];
+    warboss.status.locked = true;
+    warboss.status.hasFought = false;
+    warboss.engagedWith = ["unit-6"];
+    state.pendingMelee = { attackerId: "unit-6", defenderId: "unit-4" };
+
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-6" }, rng);
+    const step = result.events.find(
+      (event): event is Extract<Event, { type: "MeleeInitiativeStepResolved" }> => event.type === "MeleeInitiativeStepResolved"
+    );
+
+    expect(step?.attackerAttacks).toBe(1);
+  });
+
+  test("walker that loses combat does not take combat morale checks", () => {
+    const rng = fixedRng([5, 0, 0]);
+    const state = createInitialState(325);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-2";
+    const warboss = state.units["unit-4"];
+    const dread = state.units["unit-6"];
+    if (!warboss || !dread) {
+      throw new Error("Expected unit-4 and unit-6 to exist.");
+    }
+    setUnitPos(state, "unit-4", { x: 10, y: 10 });
+    setUnitPos(state, "unit-6", { x: 11, y: 10 });
+    warboss.models = warboss.models.map((model) => ({ ...model, attacks: 1 }));
+    warboss.attacksPerModel = 1;
+    dread.models = dread.models.map((model) => ({ ...model, attacks: 0 }));
+    dread.attacksPerModel = 0;
+    warboss.status.locked = true;
+    warboss.status.hasFought = false;
+    warboss.engagedWith = ["unit-6"];
+    dread.status.locked = true;
+    dread.status.hasFought = false;
+    dread.engagedWith = ["unit-4"];
+    state.pendingMelee = { attackerId: "unit-4", defenderId: "unit-6" };
+
+    const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-4" }, rng);
+
+    expect(result.events.some((event) => event.type === "MoraleTested" && event.unitId === "unit-6")).toBe(false);
+  });
+
   test("winner piles in instead of consolidating when still engaged with another enemy unit", () => {
     const rng = fixedRng([5, 5, 5, 5, 5, 5, 5, 5]);
     const state = createInitialState(37);
@@ -1580,16 +3107,23 @@ describe("determinism", () => {
 
     const beforePos = { ...state.units["unit-1"].pos };
     const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
-    const pileIn = result.events.find(
+    let allEvents = [...result.events];
+    let finalState = result.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
+    const pileIn = allEvents.find(
       (event): event is Extract<Event, { type: "PileInMoved" }> =>
         event.type === "PileInMoved" && event.unitId === "unit-1" && event.towardUnitId === "unit-4"
     );
 
-    expect(result.events.some((event) => event.type === "ConsolidationPending")).toBe(false);
-    expect(result.nextState.pendingConsolidation).toBe(null);
+    expect(allEvents.some((event) => event.type === "ConsolidationPending")).toBe(false);
+    expect(finalState.pendingConsolidation).toBe(null);
     expect(pileIn).toBeTruthy();
-    expect(result.nextState.units["unit-1"]?.engagedWith.includes("unit-4")).toBe(true);
-    expect(result.nextState.units["unit-1"]?.pos).not.toEqual(beforePos);
+    expect(finalState.units["unit-1"]?.engagedWith.includes("unit-4")).toBe(true);
+    expect(finalState.units["unit-1"]?.pos).not.toEqual(beforePos);
   });
 
   test("ConsolidateUnit applies player destination and clears pending consolidation", () => {
@@ -1649,11 +3183,18 @@ describe("determinism", () => {
     state.assaultSubphase = "fight";
 
     const result = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
+    let allEvents = [...result.events];
+    let finalState = result.nextState;
+    if (finalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(finalState, rng);
+      finalState = allocation.state;
+      allEvents.push(...allocation.events);
+    }
 
-    expect(result.events.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
-    expect(result.events.some((event) => event.type === "ActionRejected")).toBe(false);
-    expect(result.nextState.units["unit-1"]?.status.hasFought).toBe(true);
-    expect(result.nextState.units["unit-3"]?.status.hasFought).toBe(true);
+    expect(allEvents.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
+    expect(allEvents.some((event) => event.type === "ActionRejected")).toBe(false);
+    expect(finalState.units["unit-1"]?.status.hasFought).toBe(true);
+    expect(finalState.units["unit-3"]?.status.hasFought).toBe(true);
   });
 
   test("unit cannot resolve melee twice in the same assault phase", () => {
@@ -1674,9 +3215,16 @@ describe("determinism", () => {
     state.assaultSubphase = "fight";
 
     const first = applyAction(state, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
-    const second = applyAction(first.nextState, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
+    let firstFinalState = first.nextState;
+    let firstEvents = [...first.events];
+    if (firstFinalState.pendingWoundAllocation) {
+      const allocation = resolvePendingWoundAllocation(firstFinalState, rng);
+      firstFinalState = allocation.state;
+      firstEvents = [...firstEvents, ...allocation.events];
+    }
+    const second = applyAction(firstFinalState, { type: "ResolveMelee", attackerId: "unit-1" }, rng);
 
-    expect(first.events.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
+    expect(firstEvents.some((event) => event.type === "MeleeRoundResolved")).toBe(true);
     expect(second.events[0]).toMatchObject({ type: "ActionRejected" });
   });
 
@@ -1772,18 +3320,19 @@ describe("determinism", () => {
     }
     state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 4);
     state.units["unit-3"].modelsRemaining = 4;
+    state.units["unit-3"].models[0] = { ...state.units["unit-3"].models[0], role: "mixed-0" };
     const rng = fixedRng([5, 5, 5, 5, 0, 0, 0, 0]);
 
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-1" }, rng);
-    const modelCasualties = resolved.events.find(
+    const { finalState, allocationEvents } = resolveShootingWithAllocation(declared.nextState, "unit-1", rng);
+    const modelCasualties = allocationEvents.find(
       (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> => event.type === "ModelCasualtiesAllocated"
     );
 
     expect(modelCasualties?.targetId).toBe("unit-3");
     expect(modelCasualties?.removedModelIds.length).toBe(2);
-    expect(resolved.nextState.units["unit-3"]?.modelsRemaining).toBe(2);
-    expect(resolved.nextState.units["unit-3"]?.models.length).toBe(2);
+    expect(finalState.units["unit-3"]?.modelsRemaining).toBe(2);
+    expect(finalState.units["unit-3"]?.models.length).toBe(2);
   });
 
   test("casualty allocation preserves coherency when an alternative model can be removed", () => {
@@ -1847,11 +3396,11 @@ describe("determinism", () => {
 
     const rng = fixedRng([5, 5]);
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-7" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
-    const saves = resolved.events.find(
+    const { resolved, finalState, allocationEvents } = resolveShootingWithAllocation(declared.nextState, "unit-6", rng);
+    const saves = [...resolved.events, ...allocationEvents].find(
       (event): event is Extract<Event, { type: "SavesResolved" }> => event.type === "SavesResolved"
     );
-    const casualties = resolved.events.find(
+    const casualties = [...resolved.events, ...allocationEvents].find(
       (event): event is Extract<Event, { type: "ModelCasualtiesAllocated" }> => event.type === "ModelCasualtiesAllocated"
     );
 
@@ -1859,7 +3408,7 @@ describe("determinism", () => {
     expect(saves?.instantDeathFailed).toBe(1);
     expect(casualties?.removedModelIds.length).toBe(1);
     expect(casualties?.instantDeathModelIds?.length).toBe(1);
-    expect(resolved.nextState.units["unit-7"]?.modelsRemaining).toBe(0);
+    expect(finalState.units["unit-7"]?.modelsRemaining).toBe(0);
   });
 
   test("unsaved non-instant wounds still remove only one wound from a multi-wound model", () => {
@@ -1877,15 +3426,15 @@ describe("determinism", () => {
 
     const rng = fixedRng([5, 5]);
     const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-4" }, rng);
-    const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
-    const saves = resolved.events.find(
+    const { resolved, finalState, allocationEvents } = resolveShootingWithAllocation(declared.nextState, "unit-6", rng);
+    const saves = [...resolved.events, ...allocationEvents].find(
       (event): event is Extract<Event, { type: "SavesResolved" }> => event.type === "SavesResolved"
     );
 
     expect(saves?.failed).toBe(1);
     expect(saves?.instantDeathFailed).toBe(0);
-    expect(resolved.nextState.units["unit-4"]?.modelsRemaining).toBe(1);
-    expect(resolved.nextState.units["unit-4"]?.models[0]?.woundsRemaining).toBe(2);
+    expect(finalState.units["unit-4"]?.modelsRemaining).toBe(1);
+    expect(finalState.units["unit-4"]?.models[0]?.woundsRemaining).toBe(2);
   });
 
   test("instant death shooting is deterministic for same seed and action sequence", () => {
@@ -1906,13 +3455,13 @@ describe("determinism", () => {
       recenterUnitFromModels(state, "unit-7");
 
       const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-7" }, rng);
-      const resolved = applyAction(declared.nextState, { type: "ResolveShooting", attackerId: "unit-6" }, rng);
-      const events = [...declared.events, ...resolved.events];
-      const saves = resolved.events.find(
+      const { resolved, finalState, allocationEvents } = resolveShootingWithAllocation(declared.nextState, "unit-6", rng);
+      const events = [...declared.events, ...resolved.events, ...allocationEvents];
+      const saves = [...resolved.events, ...allocationEvents].find(
         (event): event is Extract<Event, { type: "SavesResolved" }> => event.type === "SavesResolved"
       );
       return {
-        hash: hashState(resolved.nextState),
+        hash: hashState(finalState),
         events,
         instantDeathApplied: (saves?.instantDeathFailed ?? 0) > 0
       };

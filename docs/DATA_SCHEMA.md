@@ -47,6 +47,7 @@ Fields:
 - `strength: number`
 - `ap: number` (use 0 or 7 for “no AP” depending on your internal model)
 - `type: { kind: "assault" | "rapid_fire" | "heavy" | "melee"; shots?: number }`
+- `twinLinked?: boolean` (rules-core shortcut for rerolling failed to-hit rolls)
 - `template?: { kind: "flame" | "blast"; radius: number; scatters?: boolean }`
 - `tags: string[]` (e.g., `twin_linked`, `power_weapon`, `rending`)
 
@@ -88,3 +89,4 @@ Use zod schemas in `rules-data`:
 - fail fast on missing ids
 - verify references exist (unit -> weapon id)
 - clamp numeric ranges (e.g., save 2..6)
+

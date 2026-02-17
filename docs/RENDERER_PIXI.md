@@ -46,6 +46,7 @@
 - Unit is a circle:
   - center at `UnitState.pos`
   - radius = `UnitState.radius`
+- Vehicles render a small front-facing marker based on `UnitState.facingRadians`.
 - Color is determined by owner/faction (set in app, not in rules-core).
 - Selected unit has outline highlight.
 
@@ -63,6 +64,9 @@
   - template overlays for flame/blast template resolution
   - damage popups show `-1` per unsaved wound; Instant Death wounds render as `-1 💀`
   - short resolve delay in web app so shooting effects play before state update
+- Assault fight hover:
+  - in assault `fight` subphase, hovering any unit in a combat highlights all models in that combat
+  - clicking any highlighted model starts whole-combat melee resolution
 
 ---
 

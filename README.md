@@ -1,154 +1,88 @@
-# README.md
+# 40kv5
 
-## Overview
-This repository contains a **web-based**, **top-down 2D** simulator inspired by **Warhammer 40,000 5th Edition (v5)** rules, starting with the **Assault on Black Reach** starter set as the initial scope.
+Web-based, top-down 2D simulator targeting **Warhammer 40,000 5th Edition** rules, scoped first to **Assault on Black Reach (AoBR)**.
 
-Key goals:
-- **No game engine** (custom code only).
-- **Deterministic simulation** (seeded RNG) with **replayable action logs**.
-- Rules implemented in a **headless core** (UI-independent).
-- “Good enough” UI: **pan/zoom**, selection, measurement, overlays, and panels.
+Core goals:
+- Headless rules engine (`rules-core`) with no UI/runtime coupling.
+- Deterministic resolution with seeded RNG.
+- Replayable action/event logs for debugging and verification.
+- Practical UI focused on playability and inspection (board, overlays, panels).
 
-> Note: Avoid embedding copyrighted rulebook text or tables. The project aims for structured, numeric rules and configurable content.
+## Monorepo layout
 
----
+```text
+apps/
+  web/               React + Vite app hosting the board UI
+packages/
+  rules-core/        Deterministic rules engine and action resolution
+  rules-data/        Data schemas/loaders (zod-oriented package scaffold)
+  renderer-pixi/     Pixi renderer package scaffold
+  shared/            Shared types and utilities
+  ai/                Heuristic AI/planning package
+docs/                Architecture, rules, roadmap, testing docs
+```
 
-## Tech stack
-- **TypeScript** (strict)
-- **React** (UI panels & orchestration)
-- **PixiJS** + **pixi-viewport** (2D rendering + camera)
-- **Zustand** (app state store)
-- **Zod** (data validation)
-- **Vitest** (unit tests)
-- **Playwright** (E2E tests)
+## Prerequisites
 
----
+- Node.js LTS (Node 20+ recommended)
+- `pnpm` 10+
 
-## Repository layout
-/apps
-/web # React SPA (Pixi board + panels)
-/packages
-/rules-core # Headless deterministic simulation engine
-/rules-data # Data files + zod schemas + loaders
-/renderer-pixi # Pixi renderer (viewport, layers, interaction)
-/shared # Geometry, ids, shared utilities
-/ai # AI policy package used by the web worker
-/docs # Architecture and implementation docs
-/tests
-/e2e # Playwright tests
+## Quick start
 
----
+From repo root:
 
-## Getting started
-
-### Prerequisites
-- **Node.js**: use an Active LTS release (recommended: Node 24 LTS)
-- **pnpm**: v10+
-
-Verify:
 ```bash
-node -v
-pnpm -v
-
-Install dependencies
-
-From the repo root:
-
 pnpm install
-
-Run the web app (dev)
 pnpm -C apps/web dev
+```
 
+Then open the URL printed by Vite (typically `http://localhost:5173`).
 
-Open the printed local URL (typically http://localhost:5173).
+## Testing
 
-Run unit tests
+Run current workspace tests:
+
+```bash
 pnpm test
+```
 
-Run E2E tests
-pnpm e2e
+Package-level watch mode examples:
 
-Core concepts
-Headless rules core
+```bash
+pnpm -C packages/rules-core test:watch
+pnpm -C packages/ai test:watch
+```
 
-All gameplay logic lives in packages/rules-core:
+## Project constraints
 
-no DOM
+Non-negotiable implementation rules:
+- `rules-core` stays headless (no DOM/React/Pixi imports).
+- All randomness comes from injected seeded RNG.
+- State changes happen only through explicit actions.
+- Action application emits detailed event logs.
+- Implement AoBR-playable scope before broader expansion.
 
-no Pixi
+See `agents.md` for the full agent constraints used in this repo.
 
-no React
+## Documentation
 
-The UI submits Actions, and the core returns:
+- `docs/ARCHITECTURE.md`
+- `docs/RULES_CORE.md`
+- `docs/RENDERER_PIXI.md`
+- `docs/DATA_SCHEMA.md`
+- `docs/TESTING.md`
+- `docs/ROADMAP.md`
+- `docs/CONTRIBUTING.md`
+- `docs/ASSAULT_V5.md`
+- `docs/IC_AND_WOUND_ALLOC_V5.md`
+- `docs/VEHICLE_DAMAGE_V5.md`
+- `docs/UNITS.md`
 
-the next GameState
+## Legal/content note
 
-a list of Event[] explaining what happened (dice, thresholds, casualties, etc.)
+Do not embed copyrighted rulebook text or tables in source or data files.  
+Represent rules as structured logic and data.
 
-Deterministic RNG and replays
+## License
 
-Randomness is generated only by a seeded RNG.
-A replay consists of:
-
-initial state (or scenario id)
-
-RNG seed
-
-action list
-
-Replaying must reproduce the same state hash and event log.
-
-Development workflow (recommended)
-
-Implement/extend rules-core first (pure logic + tests).
-
-Integrate the new actions/events into the web app.
-
-Update renderer overlays and panels to visualize events.
-
-Add/extend data in rules-data and validate with zod.
-
-Docs
-
-Start here:
-
-docs/ARCHITECTURE.md
-
-docs/RULES_CORE.md
-
-docs/RENDERER_PIXI.md
-
-docs/DATA_SCHEMA.md
-
-docs/TESTING.md
-
-docs/ROADMAP.md
-
-docs/CONTRIBUTING.md
-
-Milestones (short)
-
-M0: Monorepo + running app + Pixi viewport + selection/measure
-
-M1: Movement playable
-
-M2: Shooting playable (range/LoS/cover, hit-wound-save)
-
-M3: Morale (fallback/regroup)
-
-M4: Assault (charge + melee + consolidation)
-
-M5+: Fidelity improvements (per-model positions, allocation, templates), expansions
-
-See docs/ROADMAP.md for details.
-
-Legal / content note
-
-Do not paste or quote copyrighted rulebook text, tables, or long excerpts into code or data files.
-Keep content structured and numeric where possible, and allow user-provided data where applicable.
-
-License
-
-TBD (choose before any public distribution).
-
-::contentReference[oaicite:0]{index=0}
+TBD.

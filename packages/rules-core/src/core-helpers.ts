@@ -1,5 +1,5 @@
 import { distance } from "@aobr/shared";
-import type { GameState, ModelState, RulesRng, UnitState } from "./types";
+import type { Action, GameState, ModelState, RulesRng, UnitState } from "./types";
 
 export const MAX_MOVE_DISTANCE_INCHES = 6;
 export const MOVE_DISTANCE_CAP_INCHES = 5.99999;
@@ -7,6 +7,118 @@ export const MAX_CHARGE_DISTANCE_INCHES = 6;
 export const PHASE_ORDER: GameState["phase"][] = ["movement", "shooting", "assault"];
 export const MODEL_COHERENCY_LINK_INCHES = 2;
 export const MODEL_BASE_RADIUS_INCHES = 0.45;
+
+/**
+ * Resolves a joined Independent Character to its living host unit id.
+ * If the unit is not a joined IC (or host is unavailable), returns the requested id unchanged.
+ */
+export function resolveJoinedHostUnitId(state: GameState, requestedUnitId: string): string {
+  const requested = state.units[requestedUnitId];
+  if (!requested || !requested.isIndependentCharacter || !requested.joinedToUnitId) {
+    return requestedUnitId;
+  }
+  const host = state.units[requested.joinedToUnitId];
+  if (!host || host.modelsRemaining <= 0) {
+    return requestedUnitId;
+  }
+  return host.id;
+}
+
+/**
+ * Builds a transient charge-target group unit containing the host and all living joined IC models.
+ * The returned unit is read-only helper data used for distance/nearest-model calculations.
+ */
+export function chargeTargetGroupUnit(state: GameState, requestedUnitId: string): UnitState | null {
+  const hostId = resolveJoinedHostUnitId(state, requestedUnitId);
+  const host = state.units[hostId];
+  if (!host || host.modelsRemaining <= 0) {
+    return null;
+  }
+
+  const groupUnits: UnitState[] = [host];
+  for (const joinedIcId of host.joinedIndependentCharacterIds ?? []) {
+    const joinedIc = state.units[joinedIcId];
+    if (!joinedIc || joinedIc.modelsRemaining <= 0) {
+      continue;
+    }
+    groupUnits.push(joinedIc);
+  }
+
+  const models = groupUnits.flatMap((unit) => unit.models);
+  const center =
+    models.length > 0
+      ? models.reduce(
+          (acc, model) => ({
+            x: acc.x + model.pos.x,
+            y: acc.y + model.pos.y
+          }),
+          { x: 0, y: 0 }
+        )
+      : host.pos;
+  const radius = groupUnits.reduce((maxRadius, unit) => Math.max(maxRadius, unit.radius), host.radius);
+
+  return {
+    ...host,
+    pos:
+      models.length > 0
+        ? {
+            x: center.x / models.length,
+            y: center.y / models.length
+          }
+        : { ...host.pos },
+    radius,
+    models,
+    modelsRemaining: models.length
+  };
+}
+
+/**
+ * Normalizes action unit references so joined Independent Characters act as their host unit.
+ * Leave/Join/Select and wound-allocation actions intentionally remain untouched.
+ */
+export function normalizeActionForJoinedIndependentCharacters(state: GameState, action: Action): Action {
+  switch (action.type) {
+    case "MoveUnit":
+    case "DeclareAdvance":
+    case "ResolveAdvance":
+    case "SetUnitShootingMode":
+    case "SetUnitWeaponProfile":
+    case "ConsolidateUnit":
+      return {
+        ...action,
+        unitId: resolveJoinedHostUnitId(state, action.unitId)
+      };
+    case "DeclareShooting":
+      return {
+        ...action,
+        attackerId: resolveJoinedHostUnitId(state, action.attackerId),
+        targetId: resolveJoinedHostUnitId(state, action.targetId)
+      };
+    case "ResolveShooting":
+      return {
+        ...action,
+        attackerId: resolveJoinedHostUnitId(state, action.attackerId)
+      };
+    case "DeclareCharge":
+      return {
+        ...action,
+        chargerId: resolveJoinedHostUnitId(state, action.chargerId),
+        targetId: resolveJoinedHostUnitId(state, action.targetId)
+      };
+    case "ResolveCharge":
+      return {
+        ...action,
+        chargerId: resolveJoinedHostUnitId(state, action.chargerId)
+      };
+    case "ResolveMelee":
+      return {
+        ...action,
+        attackerId: resolveJoinedHostUnitId(state, action.attackerId)
+      };
+    default:
+      return action;
+  }
+}
 
 function modelBaseRadius(model: ModelState): number {
   return Number.isFinite(model.baseRadius) && model.baseRadius > 0 ? model.baseRadius : MODEL_BASE_RADIUS_INCHES;
@@ -19,12 +131,64 @@ export function activeModels(unit: UnitState): ModelState[] {
 export function cloneState(state: GameState): GameState {
   return {
     ...state,
+    pendingMelee: state.pendingMelee
+      ? {
+          ...state.pendingMelee,
+          ...(state.pendingMelee.combatUnitIds ? { combatUnitIds: [...state.pendingMelee.combatUnitIds] } : {}),
+          ...(state.pendingMelee.attackerSideUnitIds ? { attackerSideUnitIds: [...state.pendingMelee.attackerSideUnitIds] } : {}),
+          ...(state.pendingMelee.defenderSideUnitIds ? { defenderSideUnitIds: [...state.pendingMelee.defenderSideUnitIds] } : {}),
+          ...(state.pendingMelee.initiativeSteps ? { initiativeSteps: [...state.pendingMelee.initiativeSteps] } : {}),
+          ...(state.pendingMelee.preCombatModelsByUnit
+            ? { preCombatModelsByUnit: { ...state.pendingMelee.preCombatModelsByUnit } }
+            : {}),
+          ...(state.pendingMelee.totals
+            ? {
+                totals: {
+                  ...state.pendingMelee.totals
+                }
+              }
+            : {}),
+          ...(state.pendingMelee.stepSummary
+            ? {
+                stepSummary: {
+                  ...state.pendingMelee.stepSummary,
+                  attackerSideModelIdsAtStepStart: [...state.pendingMelee.stepSummary.attackerSideModelIdsAtStepStart],
+                  defenderSideModelIdsAtStepStart: [...state.pendingMelee.stepSummary.defenderSideModelIdsAtStepStart]
+                }
+              }
+            : {}),
+          ...(state.pendingMelee.stepPendingAllocations
+            ? {
+                stepPendingAllocations: state.pendingMelee.stepPendingAllocations.map((allocation) => ({
+                  ...allocation,
+                  pendingWounds: allocation.pendingWounds.map((wound) => ({ ...wound }))
+                }))
+              }
+            : {})
+        }
+      : null,
+    pendingWoundAllocation: state.pendingWoundAllocation
+      ? {
+          ...state.pendingWoundAllocation,
+          pendingWounds: state.pendingWoundAllocation.pendingWounds.map((wound) => ({ ...wound })),
+          allocationPool: state.pendingWoundAllocation.allocationPool.map((entry) => ({ ...entry })),
+          allocatedModelRefs: state.pendingWoundAllocation.allocatedModelRefs.map((entry) => ({ ...entry }))
+        }
+      : null,
     phaseStartModelsRemaining: { ...state.phaseStartModelsRemaining },
     units: Object.fromEntries(
       Object.entries(state.units).map(([id, unit]) => [
         id,
         {
           ...unit,
+          ...(unit.isIndependentCharacter !== undefined ? { isIndependentCharacter: unit.isIndependentCharacter } : {}),
+          ...(unit.joinedToUnitId !== undefined ? { joinedToUnitId: unit.joinedToUnitId } : {}),
+          ...(unit.joinedIndependentCharacterIds
+            ? { joinedIndependentCharacterIds: [...unit.joinedIndependentCharacterIds] }
+            : {}),
+          ...(unit.selectionLockedToHostUntilMovement !== undefined
+            ? { selectionLockedToHostUntilMovement: unit.selectionLockedToHostUntilMovement }
+            : {}),
           pos: { ...unit.pos },
           models: unit.models.map((model) => ({
             ...model,
@@ -47,6 +211,7 @@ export function cloneState(state: GameState): GameState {
               : {})
           })),
           engagedWith: [...unit.engagedWith],
+          selectedWeaponProfiles: { ...unit.selectedWeaponProfiles },
           status: { ...unit.status },
           ...(unit.vehicleState
             ? {
@@ -99,12 +264,26 @@ export function moveUnit(unit: UnitState, to: { x: number; y: number }): UnitSta
   };
 }
 
+export function facingFromTranslation(
+  from: { x: number; y: number },
+  to: { x: number; y: number }
+): number | null {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  if (Math.abs(dx) <= 1e-6 && Math.abs(dy) <= 1e-6) {
+    return null;
+  }
+  return Math.atan2(dy, dx);
+}
+
 export function withUnitPosition(unit: UnitState, to: { x: number; y: number }): UnitState {
   const dx = to.x - unit.pos.x;
   const dy = to.y - unit.pos.y;
+  const updatedFacing = unit.vehicleState ? facingFromTranslation(unit.pos, to) : null;
   return {
     ...unit,
     pos: { ...to },
+    ...(updatedFacing !== null ? { facingRadians: updatedFacing } : {}),
     models: unit.models.map((model) => ({
       ...model,
       pos: {
@@ -144,8 +323,35 @@ export function resetUnitForTurn(unit: UnitState): UnitState {
       hasRun: false,
       hasShot: false,
       firedRapidFire: false,
+      shotTargetUnitId: null,
       hasCharged: false,
       hasFought: false
+    }
+  };
+}
+
+function missileLauncherProfile(profileId: string): UnitState["weapon"] {
+  if (profileId === "krak") {
+    return {
+      id: "w_missile_launcher_krak",
+      range: 48,
+      strength: 8,
+      ap: 3,
+      type: "heavy",
+      shots: 1
+    };
+  }
+  return {
+    id: "w_missile_launcher_frag",
+    range: 48,
+    strength: 4,
+    ap: 6,
+    type: "heavy",
+    shots: 1,
+    template: {
+      kind: "blast",
+      radius: 1.5,
+      scatters: true
     }
   };
 }
@@ -409,7 +615,11 @@ export function meleeStrengthForModel(unit: UnitState, model: ModelState): numbe
   const base = modelStrength(unit, model);
   const multiplier = model.meleeWeapon?.strengthMultiplier ?? 1;
   const bonus = model.meleeWeapon?.strengthBonus ?? 0;
-  return Math.max(1, Math.floor(base * multiplier + bonus));
+  const resolved = Math.max(1, Math.floor(base * multiplier + bonus));
+  if (unit.vehicleState?.isWalker && model.meleeWeapon?.id === "mw_dread_ccw") {
+    return Math.min(10, resolved);
+  }
+  return resolved;
 }
 
 export function meleeApForModel(model: ModelState): number | null {
@@ -424,11 +634,26 @@ export function meleeAttackCountForModel(unit: UnitState, model: ModelState, has
   const weapon = modelRangedWeapon(unit, model);
   const meleeWeaponCount = (model.meleeWeapon ? 1 : 0) + (weapon.isPistol ? 1 : 0);
   const dualWeaponBonus = meleeWeaponCount >= 2 ? 1 : 0;
-  return baseAttacks + dualWeaponBonus + (hasChargeBonus ? 1 : 0);
+  let attacks = baseAttacks + dualWeaponBonus + (hasChargeBonus ? 1 : 0);
+  if (unit.vehicleState?.isWalker) {
+    const closeCombatWeaponIds = unit.vehicleState.weapons.filter((weaponId) => weaponId.startsWith("mw_"));
+    const walkerBonusAttacks = Math.max(0, closeCombatWeaponIds.length - 1);
+    attacks += walkerBonusAttacks;
+    if (unit.vehicleState.stunned || unit.vehicleState.immobilized) {
+      attacks = Math.max(1, attacks - 1);
+    }
+  }
+  return attacks;
 }
 
 export function modelRangedWeapon(unit: UnitState, model: ModelState): UnitState["weapon"] {
-  const baseWeapon = model.rangedWeapon ?? unit.weapon;
+  let baseWeapon = model.rangedWeapon ?? unit.weapon;
+  if (
+    unit.unitDefId === "sm_tactical_squad_aobr" &&
+    (baseWeapon.id === "w_missile_launcher_frag" || baseWeapon.id === "w_missile_launcher_krak")
+  ) {
+    baseWeapon = missileLauncherProfile(unit.selectedWeaponProfiles["w_missile_launcher"] ?? "frag");
+  }
   if (unit.shootingMode !== "sidearm") {
     return baseWeapon;
   }
@@ -497,6 +722,31 @@ export function shootingWeaponForModel(attacker: UnitState, model: ModelState, d
   }
 
   return weapon;
+}
+
+export function shootingWeaponsForModel(attacker: UnitState, model: ModelState, distanceInches: number): UnitState["weapon"][] {
+  if (!attacker.vehicleState) {
+    return [shootingWeaponForModel(attacker, model, distanceInches)];
+  }
+
+  const weapons = new Map<string, UnitState["weapon"]>();
+  const addWeapon = (weapon: UnitState["weapon"] | undefined): void => {
+    if (!weapon) {
+      return;
+    }
+    if (!weapons.has(weapon.id)) {
+      weapons.set(weapon.id, weapon);
+    }
+  };
+
+  addWeapon(attacker.weapon);
+  for (const attackerModel of activeModels(attacker)) {
+    addWeapon(attackerModel.rangedWeapon);
+  }
+  if (weapons.size === 0) {
+    addWeapon(shootingWeaponForModel(attacker, model, distanceInches));
+  }
+  return Array.from(weapons.values());
 }
 
 function pointToSegmentDistance(point: { x: number; y: number }, from: { x: number; y: number }, to: { x: number; y: number }): number {
@@ -724,7 +974,7 @@ export function shotCountForAttack(attacker: UnitState, distanceInches: number):
     if (distanceInches <= 12) {
       return 2;
     }
-    return attacker.status.hasMoved ? 0 : 1;
+    return attacker.vehicleState ? 1 : attacker.status.hasMoved ? 0 : 1;
   }
 
   if (attacker.weapon.type === "assault") {
@@ -732,6 +982,9 @@ export function shotCountForAttack(attacker: UnitState, distanceInches: number):
   }
 
   if (attacker.weapon.type === "heavy") {
+    if (attacker.vehicleState) {
+      return attacker.weapon.shots;
+    }
     return attacker.status.hasMoved ? 0 : attacker.weapon.shots;
   }
 
@@ -741,29 +994,36 @@ export function shotCountForAttack(attacker: UnitState, distanceInches: number):
 export function shotCountForWeapon(
   weapon: UnitState["weapon"],
   hasMoved: boolean,
-  distanceInches: number
+  distanceInches: number,
+  vehicleState?: UnitState["vehicleState"]
 ): number {
   if (weapon.type === "rapid_fire") {
     if (distanceInches <= 12) {
       return 2;
     }
-    return hasMoved ? 0 : 1;
+    return vehicleState ? 1 : hasMoved ? 0 : 1;
   }
   if (weapon.type === "assault") {
     return weapon.shots;
   }
   if (weapon.type === "heavy") {
+    if (vehicleState) {
+      return weapon.shots;
+    }
     return hasMoved ? 0 : weapon.shots;
   }
   return weapon.shots;
 }
 
 export function shotCountForModel(attacker: UnitState, model: ModelState, distanceInches: number): number {
-  const weapon = shootingWeaponForModel(attacker, model, distanceInches);
-  if (distanceInches > weapon.range) {
-    return 0;
+  let shots = 0;
+  for (const weapon of shootingWeaponsForModel(attacker, model, distanceInches)) {
+    if (distanceInches > weapon.range) {
+      continue;
+    }
+    shots += shotCountForWeapon(weapon, attacker.status.hasMoved, distanceInches, attacker.vehicleState);
   }
-  return shotCountForWeapon(weapon, attacker.status.hasMoved, distanceInches);
+  return shots;
 }
 
 export function shotCountForAttackModels(attacker: UnitState, distanceInches: number): number {

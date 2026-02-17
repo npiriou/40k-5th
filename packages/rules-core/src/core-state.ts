@@ -11,6 +11,7 @@ function baseStatus() {
     hasRun: false,
     hasShot: false,
     firedRapidFire: false,
+    shotTargetUnitId: null,
     hasCharged: false,
     hasFought: false,
     fallingBack: false,
@@ -54,6 +55,7 @@ function makeUnit(
       range: number;
       strength: number;
       ap: number;
+      twinLinked?: boolean;
       isPistol?: boolean;
       type: "assault" | "rapid_fire" | "heavy";
       shots: number;
@@ -65,9 +67,10 @@ function makeUnit(
         | {
             kind: "blast";
             radius: number;
-            scatters: boolean;
+          scatters: boolean;
           };
     };
+    isIndependentCharacter?: boolean;
   }
 ) {
   const unit: UnitState = {
@@ -75,6 +78,10 @@ function makeUnit(
     name,
     ownerId,
     unitDefId,
+    ...(stats.isIndependentCharacter ? { isIndependentCharacter: true } : {}),
+    joinedToUnitId: null,
+    joinedIndependentCharacterIds: [],
+    selectionLockedToHostUntilMovement: false,
     pos,
     radius: stats.radius,
     modelsRemaining: stats.modelCount,
@@ -90,6 +97,7 @@ function makeUnit(
     armorSave: stats.armorSave,
     weapon: stats.weapon,
     shootingMode: "default",
+    selectedWeaponProfiles: {},
     engagedWith: [],
     status: baseStatus()
   };
@@ -100,6 +108,7 @@ function makeUnit(
     unit.vehicleArmor = stats.vehicleArmor;
   }
   if (stats.vehicleState !== undefined) {
+    unit.facingRadians = ownerId === "player-1" ? 0 : Math.PI;
     unit.vehicleState = {
       openTopped: stats.vehicleState.openTopped,
       isWalker: stats.vehicleState.isWalker,
@@ -127,7 +136,6 @@ function makeTacticalSquadModels(unitId: string, pos: { x: number; y: number }):
     shots: 1,
     template: { kind: "flame" as const, radius: 1.0 }
   };
-  // TODO: rule_id=M5_MISSILE_MODE_SELECT source_reference=BRB v5 assumption=missile launcher defaults to frag profile until per-shot mode selection is implemented expected_future_behavior=let user choose frag/krak mode per shot.
   const missileFrag = {
     id: "w_missile_launcher_frag",
     range: 48,
@@ -205,6 +213,9 @@ function makeTacticalSquadUnit(pos: { x: number; y: number }): UnitState {
   });
   unit.models = makeTacticalSquadModels(unit.id, pos);
   unit.modelsRemaining = unit.models.length;
+  unit.selectedWeaponProfiles = {
+    w_missile_launcher: "frag"
+  };
   return unit;
 }
 
@@ -235,7 +246,8 @@ export function createInitialState(seed: number): GameState {
         attacksPerModel: 3,
         leadership: 9,
         armorSave: 3,
-        weapon: { id: "w_boltgun", range: 24, strength: 4, ap: 5, type: "rapid_fire", shots: 1 }
+        weapon: { id: "w_boltgun", range: 24, strength: 4, ap: 5, type: "rapid_fire", shots: 1 },
+        isIndependentCharacter: true
       }),
       "unit-2": makeTacticalSquadUnit({ x: 6, y: 12 }),
       "unit-5": makeUnit("unit-5", "Terminator Squad", "player-1", "sm_terminator_squad_aobr", { x: 5, y: 18 }, {
@@ -302,7 +314,8 @@ export function createInitialState(seed: number): GameState {
         attacksPerModel: 4,
         leadership: 9,
         armorSave: 6,
-        weapon: { id: "w_shoota", range: 18, strength: 4, ap: 6, type: "assault", shots: 2 }
+        weapon: { id: "w_shoota", range: 18, strength: 4, ap: 6, type: "assault", shots: 2 },
+        isIndependentCharacter: true
       }),
       "unit-7": makeUnit("unit-7", "Nobz Mob", "player-2", "ork_nobz_mob_aobr", { x: 15, y: 18 }, {
         radius: 1,
@@ -333,7 +346,15 @@ export function createInitialState(seed: number): GameState {
         attacksPerModel: 2,
         leadership: 7,
         armorSave: 4,
-        weapon: { id: "w_rokkit_launcha_twin_linked", range: 24, strength: 8, ap: 3, type: "assault", shots: 1 }
+        weapon: {
+          id: "w_rokkit_launcha_twin_linked",
+          range: 24,
+          strength: 8,
+          ap: 3,
+          twinLinked: true,
+          type: "assault",
+          shots: 1
+        }
       })
     },
     board: {
@@ -346,6 +367,7 @@ export function createInitialState(seed: number): GameState {
     pendingCharge: null,
     pendingMelee: null,
     pendingConsolidation: null,
+    pendingWoundAllocation: null,
     phaseStartModelsRemaining: {},
     rngState: seed >>> 0
   };

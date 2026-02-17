@@ -41,6 +41,7 @@
 - status: done
 - per-model positions + coherency graph
 - proper casualty allocation v5
+- defender-controlled wound-allocation handoff (`AllocateWound`) with explicit UI reason text
 
 ### M5.2: Fidelity improvements
 - status: done

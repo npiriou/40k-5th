@@ -4,6 +4,15 @@ export type UnitPanelEquipment = {
   id: string;
   name: string;
   detail: string;
+  profileChoice?: {
+    slotId: string;
+    selectedId: string;
+    options: Array<{
+      id: string;
+      label: string;
+      detail: string;
+    }>;
+  };
 };
 
 type UnitPanelCodex = {
@@ -138,6 +147,121 @@ export function fallbackEquipmentFromUnit(unit: GameState["units"][string]): Uni
       detail: `Melee profile${model.meleeWeapon.ap ? `, AP${model.meleeWeapon.ap}` : ""}${model.meleeWeapon.strengthMultiplier ? `, x${model.meleeWeapon.strengthMultiplier} strength` : ""}${model.meleeWeapon.strikesAtInitiative1 ? ", strikes at Initiative 1" : ""}.`
     });
   }
+  return list;
+}
+
+function titleCaseWords(value: string): string {
+  return value
+    .split(" ")
+    .filter((part) => part.length > 0)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function humanizeProfileId(id: string): string {
+  const withoutPrefix = id.replace(/^w_/, "").replace(/^mw_/, "");
+  return titleCaseWords(withoutPrefix.replaceAll("_", " "));
+}
+
+function rangedTypeLabel(type: GameState["units"][string]["weapon"]["type"]): string {
+  if (type === "rapid_fire") {
+    return "Rapid Fire";
+  }
+  if (type === "assault") {
+    return "Assault";
+  }
+  return "Heavy";
+}
+
+function missileProfileSlotDetail(profileId: string): string {
+  if (profileId === "krak") {
+    return 'Krak: R48", S8, AP3, Heavy 1.';
+  }
+  return 'Frag: R48", S4, AP6, Heavy 1, Blast.';
+}
+
+export function equipmentForModel(unit: GameState["units"][string], modelId: string | null): UnitPanelEquipment[] {
+  if (!modelId) {
+    return [];
+  }
+  const model = unit.models.find((candidate) => candidate.id === modelId);
+  if (!model) {
+    return [];
+  }
+
+  const list: UnitPanelEquipment[] = [
+    {
+      id: `eq_armor_${model.id}`,
+      name: "Armor",
+      detail: `${unit.armorSave}+ armour save.`
+    }
+  ];
+
+  const ranged = model.rangedWeapon ?? unit.weapon;
+  if (ranged) {
+    const templateDetail =
+      ranged.template?.kind === "flame"
+        ? " Template."
+        : ranged.template?.kind === "blast"
+          ? ` Blast (${ranged.template.radius}" radius)${ranged.template.scatters ? ", scatters" : ""}.`
+          : "";
+    const isMissileLauncher =
+      unit.unitDefId === "sm_tactical_squad_aobr" &&
+      (ranged.id === "w_missile_launcher_frag" || ranged.id === "w_missile_launcher_krak");
+    if (isMissileLauncher) {
+      const selectedId = unit.selectedWeaponProfiles["w_missile_launcher"] ?? "frag";
+      list.push({
+        id: `eq_ranged_${model.id}_w_missile_launcher`,
+        name: "Missile Launcher",
+        detail: missileProfileSlotDetail(selectedId),
+        profileChoice: {
+          slotId: "w_missile_launcher",
+          selectedId,
+          options: [
+            { id: "frag", label: "Frag", detail: missileProfileSlotDetail("frag") },
+            { id: "krak", label: "Krak", detail: missileProfileSlotDetail("krak") }
+          ]
+        }
+      });
+    } else {
+      list.push({
+        id: `eq_ranged_${model.id}_${ranged.id}`,
+        name: humanizeProfileId(ranged.id),
+        detail: `R${ranged.range}", S${ranged.strength}, AP${ranged.ap}, ${rangedTypeLabel(ranged.type)} ${ranged.shots}.${templateDetail}`
+      });
+    }
+  }
+
+  if (unit.unitDefId === "sm_tactical_squad_aobr" && ranged?.id !== "w_bolt_pistol") {
+    list.push({
+      id: `eq_sidearm_${model.id}_w_bolt_pistol`,
+      name: "Bolt Pistol",
+      detail: 'R12", S4, AP5, Assault 1 (Pistol).'
+    });
+  }
+
+  if (model.meleeWeapon) {
+    const melee = model.meleeWeapon;
+    const modifiers: string[] = [];
+    if (melee.ap !== undefined) {
+      modifiers.push(`AP${melee.ap}`);
+    }
+    if (melee.strengthMultiplier !== undefined) {
+      modifiers.push(`x${melee.strengthMultiplier} strength`);
+    }
+    if (melee.strengthBonus !== undefined) {
+      modifiers.push(`+${melee.strengthBonus} strength`);
+    }
+    if (melee.strikesAtInitiative1) {
+      modifiers.push("strikes at Initiative 1");
+    }
+    list.push({
+      id: `eq_melee_${model.id}_${melee.id}`,
+      name: humanizeProfileId(melee.id),
+      detail: modifiers.length > 0 ? `Melee, ${modifiers.join(", ")}.` : "Melee weapon."
+    });
+  }
+
   return list;
 }
 

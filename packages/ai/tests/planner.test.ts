@@ -7,6 +7,36 @@ function expectLegal(state: GameState, action: Action): void {
   expect(legal.ok).toBe(true);
 }
 
+function setUnitPosition(state: GameState, unitId: string, to: { x: number; y: number }): void {
+  const unit = state.units[unitId];
+  if (!unit) {
+    throw new Error(`Expected ${unitId} to exist.`);
+  }
+  const dx = to.x - unit.pos.x;
+  const dy = to.y - unit.pos.y;
+  unit.pos = { ...to };
+  unit.models = unit.models.map((model) => ({
+    ...model,
+    pos: { x: model.pos.x + dx, y: model.pos.y + dy }
+  }));
+}
+
+function nearestEligibleHostDistance(state: GameState, playerId: string, from: { x: number; y: number }): number {
+  const eligible = Object.values(state.units)
+    .filter(
+      (unit) =>
+        unit.ownerId === playerId &&
+        unit.modelsRemaining > 1 &&
+        !unit.isIndependentCharacter &&
+        !unit.vehicleState &&
+        !unit.status.fallingBack &&
+        !unit.status.locked
+    )
+    .map((unit) => Math.hypot(from.x - unit.pos.x, from.y - unit.pos.y))
+    .sort((a, b) => a - b);
+  return eligible[0] ?? Number.POSITIVE_INFINITY;
+}
+
 describe("chooseAiAction", () => {
   test("returns null when player is not active", () => {
     const state = createInitialState(11);
@@ -140,6 +170,146 @@ describe("chooseAiAction", () => {
     const first = chooseAiAction(state, "player-1");
     const second = chooseAiAction(state, "player-1");
     expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+  });
+
+  test("can allocate wounds when defender handoff belongs to AI", () => {
+    const state = createInitialState(17);
+    state.activePlayerId = "player-1";
+    const target = state.units["unit-3"];
+    if (!target) {
+      throw new Error("Expected unit-3 to exist.");
+    }
+    const firstModel = target.models[0];
+    if (!firstModel) {
+      throw new Error("Expected unit-3 to have at least one model.");
+    }
+    state.pendingWoundAllocation = {
+      source: "shooting",
+      attackerId: "unit-1",
+      targetId: "unit-3",
+      controllerPlayerId: "player-2",
+      reason: "BRB v5: defending player allocates wounds to models before saves.",
+      pendingWounds: [{ ap: 5, instantDeath: false }],
+      allocationPool: [{ unitId: "unit-3", modelId: firstModel.id }],
+      allocatedModelRefs: []
+    };
+
+    const decision = chooseAiAction(state, "player-2");
+    expect(decision?.action.type).toBe("AllocateWound");
+    if (!decision || decision.action.type !== "AllocateWound") {
+      throw new Error("Expected AllocateWound decision.");
+    }
+    expect(decision.action.targetId).toBe("unit-3");
+    expect(decision.action.modelId).toBe(firstModel.id);
+    expectLegal(state, decision.action);
+  });
+
+  test("can allocate assault wounds when defender handoff belongs to AI", () => {
+    const state = createInitialState(171);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    const target = state.units["unit-3"];
+    if (!target) {
+      throw new Error("Expected unit-3 to exist.");
+    }
+    const firstModel = target.models[0];
+    if (!firstModel) {
+      throw new Error("Expected unit-3 to have at least one model.");
+    }
+    state.pendingWoundAllocation = {
+      source: "assault",
+      attackerId: "unit-1",
+      targetId: "unit-3",
+      controllerPlayerId: "player-2",
+      reason: "BRB v5: defending player allocates wounds to models before saves.",
+      pendingWounds: [{ ap: 2, instantDeath: false }],
+      allocationPool: [{ unitId: "unit-3", modelId: firstModel.id }],
+      allocatedModelRefs: []
+    };
+
+    const decision = chooseAiAction(state, "player-2");
+    expect(decision?.action.type).toBe("AllocateWound");
+    if (!decision || decision.action.type !== "AllocateWound") {
+      throw new Error("Expected AllocateWound decision.");
+    }
+    expect(decision.action.targetId).toBe("unit-3");
+    expect(decision.action.modelId).toBe(firstModel.id);
+    expectLegal(state, decision.action);
+  });
+
+  test("movement phase chooses join for a legal independent character join", () => {
+    const state = createInitialState(172);
+    state.activePlayerId = "player-1";
+    setUnitPosition(state, "unit-1", { x: 7.8, y: 10.9 });
+
+    const decision = chooseAiAction(state, "player-1");
+    expect(decision?.action).toEqual({ type: "JoinIndependentCharacter", icUnitId: "unit-1", unitId: "unit-2" });
+    if (decision) {
+      expectLegal(state, decision.action);
+    }
+  });
+
+  test("movement phase moves unjoined IC toward nearest eligible infantry host", () => {
+    const state = createInitialState(174);
+    state.activePlayerId = "player-1";
+    setUnitPosition(state, "unit-1", { x: 8, y: 8 });
+    setUnitPosition(state, "unit-2", { x: 20, y: 8 });
+    setUnitPosition(state, "unit-3", { x: 9, y: 20 });
+    setUnitPosition(state, "unit-4", { x: 30, y: 30 });
+
+    const decision = chooseAiAction(state, "player-1");
+    expect(decision?.action.type).toBe("MoveUnit");
+    if (!decision || decision.action.type !== "MoveUnit") {
+      throw new Error("Expected MoveUnit decision.");
+    }
+    expect(decision.action.unitId).toBe("unit-1");
+    const before = nearestEligibleHostDistance(state, "player-1", { x: 8, y: 8 });
+    const after = nearestEligibleHostDistance(state, "player-1", decision.action.to);
+    expect(after).toBeLessThan(before);
+    expectLegal(state, decision.action);
+  });
+
+  test("assault charge selection does not target a joined IC separately", () => {
+    const state = createInitialState(173);
+    state.phase = "assault";
+    state.assaultSubphase = "charge";
+    state.activePlayerId = "player-1";
+
+    const charger = state.units["unit-2"];
+    const ownIc = state.units["unit-1"];
+    const enemyHost = state.units["unit-3"];
+    const enemyIc = state.units["unit-4"];
+    if (!charger || !ownIc || !enemyHost || !enemyIc) {
+      throw new Error("Expected unit-1, unit-2, unit-3, and unit-4 to exist.");
+    }
+
+    ownIc.status.hasCharged = true;
+    charger.pos = { x: 10, y: 8 };
+    charger.models = charger.models.map((model) => ({ ...model, pos: { x: model.pos.x + 1.5, y: model.pos.y } }));
+    enemyHost.pos = { x: 16, y: 8 };
+    enemyHost.models = enemyHost.models.map((model) => ({ ...model, pos: { x: model.pos.x + 2.0, y: model.pos.y } }));
+    enemyIc.pos = { x: 14.2, y: 8 };
+    enemyIc.models = enemyIc.models.map((model) => ({ ...model, pos: { x: model.pos.x + 0.2, y: model.pos.y } }));
+    enemyIc.joinedToUnitId = enemyHost.id;
+    enemyIc.selectionLockedToHostUntilMovement = true;
+    enemyHost.joinedIndependentCharacterIds = Array.from(
+      new Set([...(enemyHost.joinedIndependentCharacterIds ?? []), enemyIc.id])
+    ).sort((a, b) => a.localeCompare(b));
+    for (const unit of Object.values(state.units)) {
+      if (unit.ownerId === "player-2" && unit.id !== enemyHost.id && unit.id !== enemyIc.id) {
+        unit.modelsRemaining = 0;
+        unit.models = [];
+      }
+    }
+
+    const decision = chooseAiAction(state, "player-1");
+    expect(decision?.action.type).toBe("DeclareCharge");
+    if (!decision || decision.action.type !== "DeclareCharge") {
+      throw new Error("Expected DeclareCharge decision.");
+    }
+    expect(decision.action.targetId).toBe("unit-3");
+    expectLegal(state, decision.action);
   });
 
   test("falls back to EndPhase when no other legal action exists", () => {

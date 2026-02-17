@@ -68,6 +68,18 @@ function livingEnemyUnits(state: GameState, playerId: string): UnitState[] {
   return livingUnits(state).filter((unit) => unit.ownerId !== playerId);
 }
 
+function resolveJoinedHostUnitId(state: GameState, requestedUnitId: string): string {
+  const requested = state.units[requestedUnitId];
+  if (!requested || !requested.isIndependentCharacter || !requested.joinedToUnitId) {
+    return requestedUnitId;
+  }
+  const host = state.units[requested.joinedToUnitId];
+  if (!host || host.modelsRemaining <= 0) {
+    return requestedUnitId;
+  }
+  return host.id;
+}
+
 function nearestEnemy(state: GameState, unit: UnitState): UnitState | null {
   let best: UnitState | null = null;
   let bestDistance = Number.POSITIVE_INFINITY;
@@ -81,8 +93,59 @@ function nearestEnemy(state: GameState, unit: UnitState): UnitState | null {
   return best;
 }
 
+function eligibleIndependentCharacterHost(unit: UnitState, ownerId: string): boolean {
+  return (
+    unit.ownerId === ownerId &&
+    unit.modelsRemaining > 1 &&
+    !unit.isIndependentCharacter &&
+    !unit.vehicleState &&
+    !unit.status.fallingBack &&
+    !unit.status.locked
+  );
+}
+
+function nearestIndependentCharacterHost(state: GameState, ic: UnitState): UnitState | null {
+  let best: UnitState | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const candidate of livingFriendlyUnits(state, ic.ownerId)) {
+    if (!eligibleIndependentCharacterHost(candidate, ic.ownerId) || candidate.id === ic.id) {
+      continue;
+    }
+    const d = distance(ic.pos, candidate.pos);
+    if (d < bestDistance - 1e-6 || (Math.abs(d - bestDistance) <= 1e-6 && (best === null || candidate.id.localeCompare(best.id) < 0))) {
+      best = candidate;
+      bestDistance = d;
+    }
+  }
+  return best;
+}
+
 function legalAction(state: GameState, action: Action): Action | null {
   return isActionLegal(state, action).ok ? action : null;
+}
+
+function chooseIndependentCharacterApproachAction(state: GameState, playerId: string): AiDecision | null {
+  for (const unit of livingFriendlyUnits(state, playerId)) {
+    if (!unit.isIndependentCharacter || unit.joinedToUnitId || unit.status.hasMoved || unit.status.fallingBack || unit.status.locked) {
+      continue;
+    }
+    const host = nearestIndependentCharacterHost(state, unit);
+    if (!host) {
+      continue;
+    }
+
+    for (const factor of MOVEMENT_STEP_FACTORS) {
+      const step = FULL_MOVE_INCHES * factor;
+      for (const offset of MOVEMENT_ANGLE_OFFSETS_DEGREES) {
+        const to = clampToBoard(state, pointTowardWithOffset(unit.pos, host.pos, step, offset));
+        const action = legalAction(state, { type: "MoveUnit", unitId: unit.id, to });
+        if (action) {
+          return { action, reason: `${unit.name} moves toward ${host.name} to join.` };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function chooseMovementAction(state: GameState, playerId: string): AiDecision | null {
@@ -106,6 +169,42 @@ function chooseMovementAction(state: GameState, playerId: string): AiDecision | 
     }
   }
   return null;
+}
+
+function chooseIndependentCharacterJoinAction(state: GameState, playerId: string): AiDecision | null {
+  let best: ScoredAction | null = null;
+  const friendlies = livingFriendlyUnits(state, playerId);
+  const possibleHosts = friendlies.filter((unit) => !unit.isIndependentCharacter);
+  for (const ic of friendlies) {
+    if (!ic.isIndependentCharacter || ic.joinedToUnitId) {
+      continue;
+    }
+    for (const host of possibleHosts) {
+      if (host.id === ic.id) {
+        continue;
+      }
+      const action: Action = { type: "JoinIndependentCharacter", icUnitId: ic.id, unitId: host.id };
+      if (!isActionLegal(state, action).ok) {
+        continue;
+      }
+      const d = distance(ic.pos, host.pos);
+      const score = 100 - d;
+      const candidate: ScoredAction = {
+        action,
+        score,
+        reason: `${ic.name} joins ${host.name}.`
+      };
+      if (
+        best === null ||
+        candidate.score > best.score + 1e-6 ||
+        (Math.abs(candidate.score - best.score) <= 1e-6 && JSON.stringify(candidate.action).localeCompare(JSON.stringify(best.action)) < 0)
+      ) {
+        best = candidate;
+      }
+    }
+  }
+
+  return best ? { action: best.action, reason: best.reason } : null;
 }
 
 function chooseAdvanceResolveAction(state: GameState, unit: UnitState, maxDistance: number): AiDecision | null {
@@ -168,8 +267,17 @@ function chooseShootingDeclareAction(state: GameState, playerId: string): AiDeci
 function chooseAssaultDeclareAction(state: GameState, playerId: string): AiDecision | null {
   let best: ScoredAction | null = null;
   const enemies = livingEnemyUnits(state, playerId);
+  const enemyTargets = Array.from(
+    new Map(
+      enemies.map((unit) => {
+        const canonicalId = resolveJoinedHostUnitId(state, unit.id);
+        const canonicalUnit = state.units[canonicalId] ?? unit;
+        return [canonicalId, canonicalUnit] as const;
+      })
+    ).values()
+  );
   for (const charger of livingFriendlyUnits(state, playerId)) {
-    for (const target of enemies) {
+    for (const target of enemyTargets) {
       const action: Action = { type: "DeclareCharge", chargerId: charger.id, targetId: target.id };
       if (!isActionLegal(state, action).ok) {
         continue;
@@ -221,11 +329,76 @@ function chooseEndPhase(state: GameState): AiDecision | null {
   return null;
 }
 
+function chooseWoundAllocationAction(state: GameState, playerId: string): AiDecision | null {
+  const pending = state.pendingWoundAllocation;
+  if (!pending) {
+    return null;
+  }
+  if (pending.controllerPlayerId !== playerId) {
+    return null;
+  }
+
+  if (pending.allocationPool.length === 0) {
+    return null;
+  }
+
+  const allocationIndex = pending.allocatedModelRefs.length;
+  if (allocationIndex >= pending.pendingWounds.length) {
+    return null;
+  }
+  const nextWound = pending.pendingWounds[allocationIndex] ?? { ap: 0, instantDeath: false };
+
+  const eligibleAllocations = pending.allocationPool
+    .filter((entry) => {
+      const unit = state.units[entry.unitId];
+      if (!unit || unit.ownerId !== playerId || unit.modelsRemaining <= 0) {
+        return false;
+      }
+      const model = unit.models.find((candidate) => candidate.id === entry.modelId);
+      if (!model) {
+        return false;
+      }
+      const action: Action = { type: "AllocateWound", targetId: entry.unitId, modelId: entry.modelId };
+      return isActionLegal(state, action).ok;
+    })
+    .sort((a, b) => {
+      const unitA = state.units[a.unitId];
+      const unitB = state.units[b.unitId];
+      const modelA = unitA?.models.find((model) => model.id === a.modelId);
+      const modelB = unitB?.models.find((model) => model.id === b.modelId);
+      if (modelA && modelB && modelA.woundsRemaining !== modelB.woundsRemaining) {
+        return nextWound.instantDeath
+          ? modelA.woundsRemaining - modelB.woundsRemaining
+          : modelB.woundsRemaining - modelA.woundsRemaining;
+      }
+      const keyA = `${a.unitId}::${a.modelId}`;
+      const keyB = `${b.unitId}::${b.modelId}`;
+      return keyA.localeCompare(keyB);
+    });
+
+  const chosen = eligibleAllocations[0];
+  if (!chosen) {
+    return null;
+  }
+  const action: Action = { type: "AllocateWound", targetId: chosen.unitId, modelId: chosen.modelId };
+  if (!isActionLegal(state, action).ok) {
+    return null;
+  }
+  return {
+    action,
+    reason: `Defender allocates wound ${allocationIndex + 1}/${pending.pendingWounds.length}.`
+  };
+}
+
 /**
  * Chooses one legal action for a given AI-controlled player.
  * The policy is deterministic and uses only current public game state.
  */
 export function chooseAiAction(state: GameState, playerId: string): AiDecision | null {
+  if (state.pendingWoundAllocation) {
+    return chooseWoundAllocationAction(state, playerId);
+  }
+
   if (state.pendingConsolidation) {
     const consolidationUnit = state.units[state.pendingConsolidation.unitId];
     if (consolidationUnit && consolidationUnit.modelsRemaining > 0) {
@@ -244,7 +417,12 @@ export function chooseAiAction(state: GameState, playerId: string): AiDecision |
   }
 
   if (state.phase === "movement") {
-    return chooseMovementAction(state, playerId) ?? chooseEndPhase(state);
+    return (
+      chooseIndependentCharacterJoinAction(state, playerId) ??
+      chooseIndependentCharacterApproachAction(state, playerId) ??
+      chooseMovementAction(state, playerId) ??
+      chooseEndPhase(state)
+    );
   }
 
   if (state.phase === "shooting") {

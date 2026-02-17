@@ -25,17 +25,19 @@
 - `step: Step`
 - `units: Record<UnitId, UnitState>`
 - `board: BoardState`
+- `pendingWoundAllocation: PendingWoundAllocation | null` (defender handoff while resolving shooting or assault casualties)
 - `rngState: RngState` (or external RNG only; but must be reproducible)
 
 ### UnitState (unit-level v0)
 - `id, ownerId, unitDefId`
 - `name`
 - `pos: { x, y }` in inches (world units)
+- `facingRadians?: number` (used by vehicles; movement updates facing to movement vector)
 - `radius: number` (for collision/selection)
 - `woundsRemaining?: number` (for multi-wound units)
 - `modelsRemaining: number` (unit-level casualty approximation)
 - `models: ModelState[]` (M5.1: per-model positions + per-model remaining wounds for coherency and casualty allocation)
-- `status: { hasMoved, hasRun, hasShot, firedRapidFire, hasCharged, hasFought, fallingBack, pinned, locked }`
+- `status: { hasMoved, hasRun, hasShot, firedRapidFire, shotTargetUnitId, hasCharged, hasFought, fallingBack, pinned, locked }`
 - `engagedWith?: UnitId[]` (later for combats)
 
 ### BoardState
@@ -54,6 +56,7 @@
 - `ResolveAdvance { unitId, to }` (must be resolved immediately; move up to rolled distance)
 - `DeclareShooting { attackerId, targetId, weaponGroupId? }`
 - `ResolveShooting { attackerId }`
+- `AllocateWound { targetId, modelId }` (defender allocates one wound at a time using 5e round-robin passes)
 - `SetUnitShootingMode { unitId, mode: "default" | "sidearm" }` (current use: Tactical Squad bolter/pistol choice)
 - `DeclareCharge { chargerId, targetId }`
 - `ResolveCharge { chargerId }`
@@ -65,7 +68,8 @@
 - Rapid Fire notes:
   - `<=12"`: 2 shots.
   - `>12"` and `<=24"`: 1 shot only if model did not move.
-  - Units that fired any rapid fire weapon this turn cannot declare charge in assault.
+  - Units that fired any rapid fire weapon this turn cannot declare charge in assault (walkers are exempt).
+  - Walkers that fired may only charge the same target they shot.
 
 Prefer fewer actions early; keep a clean phase machine.
 
@@ -73,6 +77,18 @@ Assault phase machine:
 - Entering assault phase sets subphase to `charge`.
 - `EndPhase` during `charge` does **not** advance to movement; it runs automated `defender_reaction` and then enters `fight`.
 - During `fight`, active player chooses `ResolveMelee` order.
+- Selecting a fight resolves the whole connected combat (all involved units fight by initiative in one sequence).
+- Charge-style per-model movement order is deterministic: move the nearest model to the enemy first, then resolve remaining movers from furthest to nearest. This ordering is reused by `ResolveCharge`, automated `defender_reaction`, and pile-in movement.
+- During per-model assault movement resolution, collision checks ignore same-unit models that are still pending later movement in the same ordered sequence.
+- For automated `defender_reaction` and pile-in, models already in base contact with any engaged enemy stay put; every other model attempts to move up to 6" into base contact, otherwise as close as possible while legal.
+- If an Independent Character is joined to a host unit, it translates with the host during assault-phase movement (`ResolveCharge`, automated `defender_reaction`, pile-in, consolidation, and fallback/flee movement).
+- Joined Independent Characters are normalized to their host for action execution (movement, advance, shooting, charge, melee, and related resolve actions), so selecting the joined IC behaves the same as selecting the host while still allowing explicit `LeaveIndependentCharacter` in movement.
+- `DeclareCharge` normalizes a joined Independent Character target to its host unit, so selecting the joined IC charges the full joined group.
+- Charge distance checks and charge declaration measurement use the nearest model in the target joined group (host + joined ICs).
+- Assault wound allocation can pause melee resolution; play resumes after `AllocateWound` completes pending allocations.
+- Wound flow is the same in shooting and assault:
+  - fully identical target pools skip allocation handoff (roll saves/casualties directly).
+  - mixed target pools use defender allocation before saves.
 - `EndPhase` from `fight` is legal only after all active-player eligible fights are resolved.
 ---
 
@@ -94,6 +110,8 @@ Assault phase machine:
 - `MeleeInitiativeStepResolved` (per-initiative melee detail)
 - `MeleeRoundResolved`
 - `ModelCasualtiesAllocated`
+- `WoundAllocationPending` (explicit defender handoff with reason + remaining count)
+- `WoundAllocated` (one model assignment in the current round-robin allocation sequence)
 - `CoherencyChecked`
 
 Events must contain enough data to render an audit trail:
@@ -107,15 +125,27 @@ Events must contain enough data to render an audit trail:
 1. Build `ShootingContext` (attacker, target, weapon profile(s), distance, LoS, cover).
 2. Apply modifiers:
    - target validity, range changes, hit threshold, wound threshold, save type/threshold, reroll policies.
+   - twin-linked shooting rerolls failed to-hit rolls (`twinLinked` -> reroll misses once).
 3. Resolve weapon templates (if present):
    - `flame`: template footprint auto-hits
    - `blast`: deterministic scatter + blast radius hits
 4. Roll dice via injected RNG; record `DiceRolled`.
 5. Produce outcomes events.
-6. Apply casualties at unit-level:
-   - reduce `modelsRemaining`, clamp at 0
-   - unsaved wounds from attacks with `Strength >= 2 * Toughness` apply Instant Death (remove the allocated model regardless of remaining wounds)
-7. Record casualties for phase-end morale evaluation.
+6. If wounds exist:
+   - if target pool is fully identical in gaming terms, skip defender allocation handoff.
+   - if target pool is mixed, create `pendingWoundAllocation` and pass control to defender.
+7. For mixed pools, resolve `AllocateWound` actions until all wounds are assigned:
+   - one wound to each model before any model receives a second wound.
+   - repeat by passes until all wounds are allocated.
+   - engine UX optimization: full mandatory passes are auto-assigned; player chooses only the remaining modulo wounds.
+8. Resolve saves by identical model groups:
+   - roll one save batch per identical group (same relevant profile/rules/wargear).
+   - unique models are resolved individually.
+9. Apply unsaved wounds and remove casualties:
+   - mixed pools: each failed wound is applied to the exact model it was allocated to.
+   - fully identical pools: remove whole models where possible and do not spread wounds to avoid casualties.
+   - Instant Death follows the same path as above for the current pool type.
+10. Recompute unit model lists/centers and record casualties for morale checks.
 
 ---
 
@@ -136,7 +166,7 @@ Events must contain enough data to render an audit trail:
 - Units with `vehicleArmor` + `vehicleState` resolve damage through AV penetration and the 5e damage table.
 - Shooting vs vehicles:
   - to-hit remains ballistic.
-  - each hit rolls `D6 + Strength` against vehicle AV (currently front facing in core until orientation/facing is modeled).
+  - each hit rolls `D6 + Strength` against vehicle AV from the target facing arc (`front/side/rear`) derived from target orientation and attacker bearing.
   - glancing/penetrating hits can be negated by cover save.
   - each unsaved glancing/penetrating hit rolls on vehicle damage table with modifiers:
     - glancing `-2`
@@ -149,9 +179,16 @@ Events must contain enough data to render an audit trail:
   - against walkers: to-hit uses WS table and penetration uses front AV.
   - against non-walkers: attacks auto-hit if immobilized or did not move in previous movement phase; otherwise 4+.
   - non-walker melee penetration uses rear AV.
+- Walker-specific implemented rules:
+  - walkers can fire heavy/rapid fire weapons after moving and can fire all mounted ranged weapons.
+  - walker shooting declaration pivots facing toward declared target.
+  - grenade/melta-bomb style melee attacks against walkers are limited to one attack and hit on 6+ unless the walker is stunned/immobilized.
+  - stunned/immobilized walkers fight with -1 attack (minimum 1); shaken does not reduce walker melee output.
+  - walkers that lose combat do not take combat morale tests.
+  - pile-in/consolidation/sweeping-style post-combat movement is blocked for stunned/immobilized walkers.
 - Current simplifications:
   - attacker weapon choice for `Weapon Destroyed` is deterministic first-remaining weapon.
-  - shooting facing currently resolves to front AV until per-vehicle orientation is tracked.
+  - a full volley uses one facing context derived from the nearest firing origin rather than per-hit/per-model arc checks.
 
 ---
 

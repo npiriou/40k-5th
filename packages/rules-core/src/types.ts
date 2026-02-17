@@ -10,6 +10,7 @@ export interface WeaponProfile {
   range: number;
   strength: number;
   ap: number;
+  twinLinked?: boolean;
   isPistol?: boolean;
   type: "assault" | "rapid_fire" | "heavy";
   shots: number;
@@ -57,7 +58,12 @@ export interface UnitState {
   name: string;
   ownerId: string;
   unitDefId: string;
+  isIndependentCharacter?: boolean;
+  joinedToUnitId?: string | null;
+  joinedIndependentCharacterIds?: string[];
+  selectionLockedToHostUntilMovement?: boolean;
   pos: Point;
+  facingRadians?: number;
   radius: number;
   modelsRemaining: number;
   models: ModelState[];
@@ -88,18 +94,96 @@ export interface UnitState {
   };
   weapon: WeaponProfile;
   shootingMode: UnitShootingMode;
+  selectedWeaponProfiles: Record<string, string>;
   engagedWith: string[];
   status: {
     hasMoved: boolean;
     hasRun: boolean;
     hasShot: boolean;
     firedRapidFire: boolean;
+    shotTargetUnitId?: string | null;
     hasCharged: boolean;
     hasFought: boolean;
     fallingBack: boolean;
     pinned: boolean;
     locked: boolean;
   };
+}
+
+export interface PendingMeleeAllocationBatch {
+  attackerId: string;
+  targetId: string;
+  pendingWounds: Array<{
+    ap: number;
+    instantDeath: boolean;
+    strength?: number;
+  }>;
+}
+
+export interface PendingMeleeStepSummary {
+  initiative: number;
+  attackerStrikers: number;
+  attackerAttacks: number;
+  attackerHits: number;
+  attackerWounds: number;
+  attackerUnsavedInflicted: number;
+  attackerInstantDeathInflicted: number;
+  defenderStrikers: number;
+  defenderAttacks: number;
+  defenderHits: number;
+  defenderWounds: number;
+  defenderUnsavedInflicted: number;
+  defenderInstantDeathInflicted: number;
+  attackerSideModelIdsAtStepStart: string[];
+  defenderSideModelIdsAtStepStart: string[];
+}
+
+export interface PendingMeleeTotals {
+  attackerAttacks: number;
+  attackerHits: number;
+  attackerWounds: number;
+  attackerUnsaved: number;
+  attackerInstantDeath: number;
+  defenderAttacks: number;
+  defenderHits: number;
+  defenderWounds: number;
+  defenderUnsaved: number;
+  defenderInstantDeath: number;
+}
+
+export interface PendingMeleeState {
+  attackerId: string;
+  defenderId: string;
+  combatUnitIds?: string[];
+  attackerSideUnitIds?: string[];
+  defenderSideUnitIds?: string[];
+  initiativeSteps?: number[];
+  nextInitiativeIndex?: number;
+  preCombatModelsByUnit?: Record<string, number>;
+  totals?: PendingMeleeTotals;
+  stepSummary?: PendingMeleeStepSummary | null;
+  stepPendingAllocations?: PendingMeleeAllocationBatch[];
+}
+
+export interface PendingWoundAllocationState {
+  source: "shooting" | "assault";
+  attackerId: string;
+  targetId: string;
+  controllerPlayerId: string;
+  reason: string;
+  pendingWounds: Array<{
+    ap: number;
+    instantDeath: boolean;
+    strength?: number;
+  }>;
+  allocationPool: Array<{
+    unitId: string;
+    modelId: string;
+  }>;
+  allocatedModelRefs: Array<{
+    unitId: string;
+    modelId: string;
+  }>;
 }
 
 export interface GameState {
@@ -143,18 +227,14 @@ export interface GameState {
         targetId: string;
       }
     | null;
-  pendingMelee:
-    | {
-        attackerId: string;
-        defenderId: string;
-      }
-    | null;
+  pendingMelee: PendingMeleeState | null;
   pendingConsolidation:
     | {
         unitId: string;
         maxDistance: number;
       }
     | null;
+  pendingWoundAllocation: PendingWoundAllocationState | null;
   phaseStartModelsRemaining: Record<string, number>;
   rngState: number;
 }
@@ -199,6 +279,12 @@ export type Action =
       mode: UnitShootingMode;
     }
   | {
+      type: "SetUnitWeaponProfile";
+      unitId: string;
+      slotId: string;
+      profileId: string;
+    }
+  | {
       type: "DeclareCharge";
       chargerId: string;
       targetId: string;
@@ -215,6 +301,20 @@ export type Action =
       type: "ConsolidateUnit";
       unitId: string;
       to: Point;
+    }
+  | {
+      type: "AllocateWound";
+      targetId: string;
+      modelId: string;
+    }
+  | {
+      type: "JoinIndependentCharacter";
+      icUnitId: string;
+      unitId: string;
+    }
+  | {
+      type: "LeaveIndependentCharacter";
+      icUnitId: string;
     };
 
 export type Event =
@@ -254,6 +354,12 @@ export type Event =
       type: "UnitShootingModeSet";
       unitId: string;
       mode: UnitShootingMode;
+    }
+  | {
+      type: "UnitWeaponProfileSet";
+      unitId: string;
+      slotId: string;
+      profileId: string;
     }
   | {
       type: "PileInMoved";
@@ -304,7 +410,7 @@ export type Event =
     }
   | {
       type: "DiceRolled";
-      stage: "to_hit" | "to_wound" | "saves" | "armor_penetration" | "vehicle_damage";
+      stage: "to_hit" | "to_hit_reroll_misses" | "to_wound" | "saves" | "armor_penetration" | "vehicle_damage";
       attackerId: string;
       targetId: string;
       rolls: number[];
@@ -402,7 +508,7 @@ export type Event =
       targetId: string;
       removedModelIds: string[];
       instantDeathModelIds?: string[];
-      method: "nearest_to_source";
+      method: "nearest_to_source" | "defender_allocated";
     }
   | {
       type: "CoherencyChecked";
@@ -490,6 +596,35 @@ export type Event =
       type: "ConsolidationPending";
       unitId: string;
       maxDistance: number;
+    }
+  | {
+      type: "WoundAllocationPending";
+      source: "shooting" | "assault";
+      attackerId: string;
+      targetId: string;
+      controllerPlayerId: string;
+      reason: string;
+      totalUnsavedWounds: number;
+      nextWoundIndex: number;
+    }
+  | {
+      type: "WoundAllocated";
+      targetId: string;
+      modelId: string;
+      targetUnitId: string;
+      allocationIndex: number;
+      totalAllocations: number;
+      passIndex: number;
+    }
+  | {
+      type: "IndependentCharacterJoined";
+      icUnitId: string;
+      unitId: string;
+    }
+  | {
+      type: "IndependentCharacterLeft";
+      icUnitId: string;
+      unitId: string;
     };
 
 export interface RulesRng {
