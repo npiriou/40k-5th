@@ -38,6 +38,7 @@
 - Move tool:
   - when unit selected, click destination to propose move
   - show ghost + distance
+  - movement ghost/click target is snapped through `rules-core` `resolveMoveDestination`; ghosts use returned per-model positions so formations can "flow" around blockers
   - UI confirms and dispatches `MoveUnit` action
 
 ---
@@ -85,7 +86,7 @@ Presentation inputs:
 - `suppressRuler` can be set by the app to temporarily hide ruler/ghost previews while combat animations resolve
 
 It must not:
-- compute legality
+- compute legality locally (querying legality/snap helpers from rules-core is allowed)
 - compute dice
 - mutate core state
 

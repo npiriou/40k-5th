@@ -21,4 +21,4 @@ export const DEFENDER_REACTION_SETTLE_MIN_MS = 700;
 
 export type SceneMode = "start" | "deploy" | "battle" | "end";
 export type DeploymentMode = "auto" | "p1p2";
-export type OpponentMode = "human" | "ai";
+export type OpponentMode = "human" | "ai" | "ai_vs_ai";

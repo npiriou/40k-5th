@@ -1,6 +1,6 @@
 import { Application, Container, Graphics, Sprite, Text, type FederatedPointerEvent } from "pixi.js";
 import { Viewport } from "pixi-viewport";
-import { isActionLegal, type Event, type GameState, type UnitState } from "@aobr/rules-core";
+import { isActionLegal, resolveMoveDestination, type Event, type GameState, type ModelState, type UnitState } from "@aobr/rules-core";
 
 const PX_PER_INCH = 20;
 const INITIAL_TABLE_ZOOM = 1.5;
@@ -191,6 +191,16 @@ export class PixiBoardRenderer {
   private readonly onAnimationStateChange: ((isAnimating: boolean) => void) | undefined;
   private readonly meleeRoundAnimationSuppressedBySteps = new Set<string>();
   private animationBusy = false;
+  private cachedMovementPreview:
+    | {
+        stateRef: GameState;
+        unitId: string;
+        qx: number;
+        qy: number;
+        maxDistance: number;
+        result: ReturnType<typeof resolveMoveDestination>;
+      }
+    | null = null;
 
   private isRulerPhase(phase: GameState["phase"]): boolean {
     if (this.presentation.suppressRuler) {
@@ -353,17 +363,27 @@ export class PixiBoardRenderer {
       controlledByAllocator && allocatable && legalAllocation ? "crosshair" : "not-allowed";
   }
 
-  private drawUnitGhost(unit: UnitState, dxPx: number, dyPx: number): void {
-    const models = this.activeModels(unit);
+  private drawUnitGhost(unit: UnitState, dxPx: number, dyPx: number, previewModels?: ModelState[]): void {
+    const models = previewModels ?? this.activeModels(unit);
     if (models.length === 0) {
       return;
     }
-    const previewFacing = Math.abs(dxPx) > 1e-6 || Math.abs(dyPx) > 1e-6 ? Math.atan2(dyPx, dxPx) : this.unitFacingRadians(unit);
+    const previewCenter =
+      previewModels && previewModels.length > 0
+        ? previewModels.reduce(
+            (acc, model) => ({ x: acc.x + model.pos.x, y: acc.y + model.pos.y }),
+            { x: 0, y: 0 }
+          )
+        : null;
+    const previewDxPx = previewCenter ? (previewCenter.x / previewModels!.length - unit.pos.x) * PX_PER_INCH : dxPx;
+    const previewDyPx = previewCenter ? (previewCenter.y / previewModels!.length - unit.pos.y) * PX_PER_INCH : dyPx;
+    const previewFacing =
+      Math.abs(previewDxPx) > 1e-6 || Math.abs(previewDyPx) > 1e-6 ? Math.atan2(previewDyPx, previewDxPx) : this.unitFacingRadians(unit);
     this.ghostGraphics.lineStyle(2, 0x53c8ff, 0.75);
     for (const model of models) {
-      const radiusPx = this.modelRadiusPx(unit, model.id);
-      const x = model.pos.x * PX_PER_INCH + dxPx;
-      const y = model.pos.y * PX_PER_INCH + dyPx;
+      const radiusPx = model.baseRadius * PX_PER_INCH;
+      const x = model.pos.x * PX_PER_INCH + (previewModels ? 0 : dxPx);
+      const y = model.pos.y * PX_PER_INCH + (previewModels ? 0 : dyPx);
       this.ghostGraphics.beginFill(0x53c8ff, 0.2);
       this.ghostGraphics.drawCircle(x, y, radiusPx);
       this.ghostGraphics.endFill();
@@ -371,6 +391,46 @@ export class PixiBoardRenderer {
         this.drawVehicleFrontMarker(this.ghostGraphics, radiusPx, previewFacing, { x, y }, 0x9fe4ff, 0.9);
       }
     }
+  }
+
+  private resolveMovementPreviewCached(
+    unitId: string,
+    world: { x: number; y: number },
+    maxDistance: number
+  ): ReturnType<typeof resolveMoveDestination> {
+    const worldInches = { x: world.x / PX_PER_INCH, y: world.y / PX_PER_INCH };
+    const qx = Math.round(worldInches.x * 5);
+    const qy = Math.round(worldInches.y * 5);
+    const cached = this.cachedMovementPreview;
+    if (
+      cached &&
+      cached.stateRef === this.state &&
+      cached.unitId === unitId &&
+      Math.abs(cached.maxDistance - maxDistance) <= 1e-9 &&
+      cached.qx === qx &&
+      cached.qy === qy
+    ) {
+      return cached.result;
+    }
+    const result = resolveMoveDestination(
+      this.state,
+      unitId,
+      worldInches,
+      {
+        enforceEnemyOneInchGap: true,
+        avoidBlockingTerrain: true,
+        maxDistance
+      }
+    );
+    this.cachedMovementPreview = {
+      stateRef: this.state,
+      unitId,
+      qx,
+      qy,
+      maxDistance,
+      result
+    };
+    return result;
   }
 
   private unitFacingRadians(unit: UnitState): number {
@@ -618,6 +678,8 @@ export class PixiBoardRenderer {
         this.selectedUnitDistance = "";
         return;
       }
+      const previewRootId = this.resolveJoinedGroupRootUnitId(selectedUnit.id);
+      const previewAnchorUnit = this.state.phase === "movement" ? (this.state.units[previewRootId] ?? selectedUnit) : selectedUnit;
 
       const isAssaultConsolidation =
         this.state.phase === "assault" && this.state.pendingConsolidation?.unitId === selectedUnit.id;
@@ -672,8 +734,8 @@ export class PixiBoardRenderer {
         return;
       }
 
-      const fromX = selectedUnit.pos.x * PX_PER_INCH;
-      const fromY = selectedUnit.pos.y * PX_PER_INCH;
+      const fromX = previewAnchorUnit.pos.x * PX_PER_INCH;
+      const fromY = previewAnchorUnit.pos.y * PX_PER_INCH;
       const rawDx = world.x - fromX;
       const rawDy = world.y - fromY;
       const rawDistPx = Math.hypot(rawDx, rawDy);
@@ -689,8 +751,14 @@ export class PixiBoardRenderer {
           : MAX_MOVE_PREVIEW_INCHES;
       const maxDistPx = maxPreviewInches * PX_PER_INCH;
       const factor = rawDistPx > maxDistPx && rawDistPx > 0 ? maxDistPx / rawDistPx : 1;
-      const toX = fromX + rawDx * factor;
-      const toY = fromY + rawDy * factor;
+      let toX = fromX + rawDx * factor;
+      let toY = fromY + rawDy * factor;
+      let resolvedMovement: ReturnType<typeof resolveMoveDestination> | null = null;
+      if (this.state.phase === "movement") {
+        resolvedMovement = this.resolveMovementPreviewCached(previewAnchorUnit.id, world, maxPreviewInches);
+        toX = resolvedMovement.to.x * PX_PER_INCH;
+        toY = resolvedMovement.to.y * PX_PER_INCH;
+      }
       const inches = Math.hypot(toX - fromX, toY - fromY) / PX_PER_INCH;
       this.selectedUnitDistance = `${inches.toFixed(2)}"`;
 
@@ -699,16 +767,18 @@ export class PixiBoardRenderer {
       this.overlayGraphics.lineTo(toX, toY);
 
       if (this.state.phase === "movement" || isAssaultConsolidation || isShootingAdvance) {
-        const previewGroupIds = this.joinedGroupUnitIds(selectedUnit.id);
+        const previewGroupIds = this.joinedGroupUnitIds(this.state.phase === "movement" ? previewAnchorUnit.id : selectedUnit.id);
         if (previewGroupIds.length === 0) {
-          this.drawUnitGhost(selectedUnit, toX - fromX, toY - fromY);
+          this.drawUnitGhost(previewAnchorUnit, toX - fromX, toY - fromY, resolvedMovement?.models);
         } else {
           for (const previewUnitId of previewGroupIds) {
             const previewUnit = this.state.units[previewUnitId];
             if (!previewUnit || previewUnit.modelsRemaining <= 0) {
               continue;
             }
-            this.drawUnitGhost(previewUnit, toX - fromX, toY - fromY);
+            const previewModels =
+              this.state.phase === "movement" && previewUnit.id === previewAnchorUnit.id ? resolvedMovement?.models : undefined;
+            this.drawUnitGhost(previewUnit, toX - fromX, toY - fromY, previewModels);
           }
         }
       }
@@ -741,6 +811,7 @@ export class PixiBoardRenderer {
   ): void {
     const previousState = this.state;
     this.state = state;
+    this.cachedMovementPreview = null;
     this.updateBoardCursor(null);
     if (presentation) {
       this.presentation = {

@@ -11,6 +11,7 @@
 - `createInitialState(scenario, catalog, seed): GameState`
 - `enumerateLegalActions(state): Action[]` (optional early; can start with `isActionLegal`)
 - `isActionLegal(state, action): { ok: boolean; reason?: string }`
+- `resolveMoveDestination(state, unitId, requestedTo, options): { to, adjusted, legal, models? }`
 - `applyAction(state, action, rng): { nextState: GameState; events: Event[] }`
 - `hashState(state): string`
 
@@ -65,6 +66,10 @@
 - Advance notes:
   - Declaring advance marks the unit as having acted in shooting (`hasShot = true`).
   - Units that advanced (`hasRun = true`) cannot declare charges in the same turn's assault phase.
+- Movement destination notes:
+  - normal move/advance destination legality rejects model-overlap, enemy <1" end gaps, and overlap with `blocking` terrain footprints.
+  - `resolveMoveDestination` deterministically searches for the nearest legal endpoint within the allowed move distance and returns per-model resolved positions.
+  - `MoveUnit` uses that per-model placement (non-rigid/"liquid" movement) so models may reposition independently while preserving coherency and per-model move limits.
 - Rapid Fire notes:
   - `<=12"`: 2 shots.
   - `>12"` and `<=24"`: 1 shot only if model did not move.
@@ -85,6 +90,7 @@ Assault phase machine:
 - Joined Independent Characters are normalized to their host for action execution (movement, advance, shooting, charge, melee, and related resolve actions), so selecting the joined IC behaves the same as selecting the host while still allowing explicit `LeaveIndependentCharacter` in movement.
 - `DeclareCharge` normalizes a joined Independent Character target to its host unit, so selecting the joined IC charges the full joined group.
 - Charge distance checks and charge declaration measurement use the nearest model in the target joined group (host + joined ICs).
+- `DeclareCharge` additionally requires at least one charging model to have a legal path to base contact (within 6", without crossing `blocking` terrain or another unit's bases).
 - Assault wound allocation can pause melee resolution; play resumes after `AllocateWound` completes pending allocations.
 - Wound flow is the same in shooting and assault:
   - fully identical target pools skip allocation handoff (roll saves/casualties directly).

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { applyAction, createInitialState, createRng, hashState, isActionLegal, type Action, type Event, type RulesRng } from "../src";
+import { applyAction, createInitialState, createRng, hashState, isActionLegal, resolveMoveDestination, type Action, type Event, type RulesRng } from "../src";
 import { allocateModelCasualties } from "../src/core-helpers";
 
 function chooseNextAllocation(state: ReturnType<typeof createInitialState>): { unitId: string; modelId: string } {
@@ -357,8 +357,9 @@ describe("determinism", () => {
     expect(moved.events.some((event) => event.type === "IndependentCharacterLeft")).toBe(false);
     expect(icAfter.joinedToUnitId).toBe("unit-2");
     expect((hostAfter.joinedIndependentCharacterIds ?? []).includes("unit-1")).toBe(true);
-    expect(hostAfter.pos.x).toBeCloseTo(to.x, 5);
-    expect(hostAfter.pos.y).toBeCloseTo(to.y, 5);
+    const hostTravel = Math.hypot(hostAfter.pos.x - hostBefore.x, hostAfter.pos.y - hostBefore.y);
+    expect(hostTravel).toBeGreaterThan(1e-6);
+    expect(hostTravel).toBeLessThanOrEqual(0.80001);
     const hostDx = hostAfter.pos.x - hostBefore.x;
     const hostDy = hostAfter.pos.y - hostBefore.y;
     const icDx = icAfter.pos.x - icBefore.x;
@@ -774,35 +775,134 @@ describe("determinism", () => {
     expectAngleNear(facing, expected);
   });
 
-  test("move is rejected if it would overlap another model", () => {
+  test("move near an occupied destination is adjusted to avoid overlap", () => {
     const state = createInitialState(101);
     const rng = createRng(101);
     setUnitPos(state, "unit-2", { x: 8, y: 6 });
 
     const result = applyAction(state, { type: "MoveUnit", unitId: "unit-1", to: { x: 8, y: 6 } }, rng);
-    expect(result.events[0]).toMatchObject({ type: "ActionRejected", reason: "Move would overlap another model." });
+    expect(result.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    const moved = result.nextState.units["unit-1"];
+    const blocker = result.nextState.units["unit-2"];
+    if (!moved || !blocker) {
+      throw new Error("Expected moved unit and blocker.");
+    }
+    for (const movedModel of moved.models) {
+      for (const blockerModel of blocker.models) {
+        const centerDistance = Math.hypot(movedModel.pos.x - blockerModel.pos.x, movedModel.pos.y - blockerModel.pos.y);
+        expect(centerDistance).toBeGreaterThanOrEqual(movedModel.baseRadius + blockerModel.baseRadius - 0.0001);
+      }
+    }
   });
 
-  test("move clamp still enforces overlap rejection at final destination", () => {
+  test("move clamp near crowded destination still resolves to a non-overlapping endpoint", () => {
     const state = createInitialState(103);
     const rng = createRng(103);
     setUnitPos(state, "unit-3", { x: 24, y: 6 });
     setUnitPos(state, "unit-4", { x: 12, y: 6 });
 
     const result = applyAction(state, { type: "MoveUnit", unitId: "unit-1", to: { x: 30, y: 6 } }, rng);
-    expect(result.events[0]).toMatchObject({ type: "ActionRejected", reason: "Move would overlap another model." });
+    expect(result.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    const moved = result.nextState.units["unit-1"];
+    const blockerA = result.nextState.units["unit-3"];
+    const blockerB = result.nextState.units["unit-4"];
+    if (!moved || !blockerA || !blockerB) {
+      throw new Error("Expected moved unit and blockers.");
+    }
+    for (const movedModel of moved.models) {
+      for (const blockerModel of [...blockerA.models, ...blockerB.models]) {
+        const centerDistance = Math.hypot(movedModel.pos.x - blockerModel.pos.x, movedModel.pos.y - blockerModel.pos.y);
+        expect(centerDistance).toBeGreaterThanOrEqual(movedModel.baseRadius + blockerModel.baseRadius - 0.0001);
+      }
+    }
   });
 
-  test("move is rejected if it ends within 1 inch of enemy outside assault", () => {
+  test("move near enemy is adjusted to preserve 1-inch gap outside assault", () => {
     const state = createInitialState(102);
     const rng = createRng(102);
     setUnitPos(state, "unit-3", { x: 12, y: 6 });
 
     const result = applyAction(state, { type: "MoveUnit", unitId: "unit-1", to: { x: 10.2, y: 6 } }, rng);
-    expect(result.events[0]).toMatchObject({
-      type: "ActionRejected",
-      reason: "Move would end within 1\" of an enemy model outside assault."
+    expect(result.events.some((event) => event.type === "ActionRejected")).toBe(false);
+    const moved = result.nextState.units["unit-1"];
+    const enemy = result.nextState.units["unit-3"];
+    if (!moved || !enemy) {
+      throw new Error("Expected moved unit and enemy.");
+    }
+    for (const movedModel of moved.models) {
+      const minEdgeDistance = modelEdgeDistanceToUnit(movedModel, enemy);
+      expect(minEdgeDistance).toBeGreaterThanOrEqual(1 - 0.0001);
+    }
+  });
+
+  test("resolveMoveDestination adjusts blocked movement target to a legal endpoint", () => {
+    const state = createInitialState(910);
+    setUnitPos(state, "unit-1", { x: 6, y: 6 });
+    setUnitPos(state, "unit-3", { x: 11.8, y: 6 });
+
+    const requested = { x: 11.6, y: 6 };
+    const resolved = resolveMoveDestination(state, "unit-1", requested, {
+      maxDistance: 6,
+      enforceEnemyOneInchGap: true,
+      avoidBlockingTerrain: true
     });
+
+    expect(resolved.legal).toBe(true);
+    expect(Math.hypot(resolved.to.x - requested.x, resolved.to.y - requested.y)).toBeGreaterThan(1e-6);
+    expect(Math.hypot(resolved.to.x - state.units["unit-1"]!.pos.x, resolved.to.y - state.units["unit-1"]!.pos.y)).toBeLessThanOrEqual(
+      6.00001
+    );
+    expect(isActionLegal(state, { type: "MoveUnit", unitId: "unit-1", to: resolved.to }).ok).toBe(true);
+  });
+
+  test("resolveMoveDestination avoids blocking terrain footprints", () => {
+    const state = createInitialState(911);
+    setUnitPos(state, "unit-1", { x: 6, y: 6 });
+    state.board.features = [
+      {
+        kind: "blocking",
+        rect: { x: 8.4, y: 5.2, w: 2, h: 1.6 }
+      }
+    ];
+
+    const requested = { x: 9.2, y: 6 };
+    const directLegal = isActionLegal(state, { type: "MoveUnit", unitId: "unit-1", to: requested });
+    const resolved = resolveMoveDestination(state, "unit-1", requested, {
+      maxDistance: 6,
+      enforceEnemyOneInchGap: true,
+      avoidBlockingTerrain: true
+    });
+
+    expect(directLegal.ok).toBe(true);
+    expect(resolved.legal).toBe(true);
+    expect(resolved.adjusted).toBe(true);
+    expect(isActionLegal(state, { type: "MoveUnit", unitId: "unit-1", to: resolved.to }).ok).toBe(true);
+    expect(Math.hypot(resolved.to.x - requested.x, resolved.to.y - requested.y)).toBeGreaterThan(1e-6);
+  });
+
+  test("resolveMoveDestination is deterministic for identical inputs", () => {
+    const state = createInitialState(912);
+    setUnitPos(state, "unit-1", { x: 6, y: 6 });
+    setUnitPos(state, "unit-3", { x: 11.8, y: 6 });
+    state.board.features = [
+      {
+        kind: "blocking",
+        rect: { x: 8.4, y: 5.2, w: 2, h: 1.6 }
+      }
+    ];
+    const requested = { x: 9.2, y: 6 };
+    const first = resolveMoveDestination(state, "unit-1", requested, {
+      maxDistance: 6,
+      enforceEnemyOneInchGap: true,
+      avoidBlockingTerrain: true
+    });
+    const second = resolveMoveDestination(state, "unit-1", requested, {
+      maxDistance: 6,
+      enforceEnemyOneInchGap: true,
+      avoidBlockingTerrain: true
+    });
+
+    expect(first).toEqual(second);
   });
 
   test("unit can only move once per movement phase", () => {
@@ -1305,6 +1405,52 @@ describe("determinism", () => {
     expect(resolved.nextState.units["unit-1"]?.status.hasMoved).toBe(true);
     expect(resolved.nextState.units["unit-1"]?.status.hasRun).toBe(true);
     expect(resolved.nextState.units["unit-1"]?.status.hasShot).toBe(true);
+  });
+
+  test("resolving advance for joined independent character moves host and joined IC together", () => {
+    const { state } = toShootingPhase(4301);
+    const rng = fixedRng([4]);
+    setUnitPos(state, "unit-3", { x: 18, y: 18 });
+    setUnitPos(state, "unit-4", { x: 20, y: 18 });
+    setUnitPos(state, "unit-2", { x: 10, y: 10 });
+    setUnitPos(state, "unit-1", { x: 10.7, y: 10.1 });
+    forceJoinIndependentCharacter(state, "unit-1", "unit-2");
+
+    const declared = applyAction(state, { type: "DeclareAdvance", unitId: "unit-1" }, rng);
+    const hostBefore = declared.nextState.units["unit-2"]?.pos;
+    const icBefore = declared.nextState.units["unit-1"]?.pos;
+    if (!hostBefore || !icBefore) {
+      throw new Error("Expected joined unit-1 and host unit-2 before resolve advance.");
+    }
+
+    const resolved = applyAction(
+      declared.nextState,
+      { type: "ResolveAdvance", unitId: "unit-1", to: { x: hostBefore.x + 1, y: hostBefore.y } },
+      rng
+    );
+    const rejected = resolved.events.find((event): event is Extract<Event, { type: "ActionRejected" }> => event.type === "ActionRejected");
+    expect(rejected).toBeUndefined();
+
+    const hostAfter = resolved.nextState.units["unit-2"];
+    const icAfter = resolved.nextState.units["unit-1"];
+    if (!hostAfter || !icAfter) {
+      throw new Error("Expected joined unit-1 and host unit-2 after resolve advance.");
+    }
+    const hostDx = hostAfter.pos.x - hostBefore.x;
+    const hostDy = hostAfter.pos.y - hostBefore.y;
+    const icDx = icAfter.pos.x - icBefore.x;
+    const icDy = icAfter.pos.y - icBefore.y;
+
+    expect(icAfter.joinedToUnitId).toBe("unit-2");
+    expect((hostAfter.joinedIndependentCharacterIds ?? []).includes("unit-1")).toBe(true);
+    expect(hostDx).toBeCloseTo(icDx, 5);
+    expect(hostDy).toBeCloseTo(icDy, 5);
+    expect(hostAfter.status.hasMoved).toBe(true);
+    expect(icAfter.status.hasMoved).toBe(true);
+    expect(hostAfter.status.hasRun).toBe(true);
+    expect(icAfter.status.hasRun).toBe(true);
+    expect(hostAfter.status.hasShot).toBe(true);
+    expect(icAfter.status.hasShot).toBe(true);
   });
 
   test("unit that advanced in shooting cannot declare charge in assault phase", () => {
@@ -1886,6 +2032,66 @@ describe("determinism", () => {
     expect(result.nextState.units["unit-3"]?.status.fallingBack).toBe(false);
   });
 
+  test("joined unit regroup uses highest leadership and resolves once as a single unit", () => {
+    const rng = fixedRng([3, 3]);
+    const state = createInitialState(14014);
+    state.phase = "assault";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-3", { x: 14, y: 10 });
+    setUnitPos(state, "unit-4", { x: 14.7, y: 10.2 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+    state.units["unit-3"].status.fallingBack = true;
+    state.units["unit-4"].status.fallingBack = true;
+    state.units["unit-4"].leadership = 10;
+    state.units["unit-4"].models = state.units["unit-4"].models.map((model) => ({ ...model, leadership: 10 }));
+
+    const result = applyAction(state, { type: "EndPhase" }, rng);
+    const regroupEvents = result.events.filter(
+      (event): event is Extract<Event, { type: "RegroupTested" }> => event.type === "RegroupTested"
+    );
+
+    expect(result.nextState.phase).toBe("movement");
+    expect(result.nextState.activePlayerId).toBe("player-2");
+    expect(regroupEvents.length).toBe(1);
+    expect(regroupEvents[0]?.unitId).toBe("unit-3");
+    expect(regroupEvents[0]?.leadership).toBe(10);
+    expect(regroupEvents[0]?.passed).toBe(true);
+    expect(result.events.some((event) => event.type === "Regrouped" && event.unitId === "unit-3")).toBe(true);
+    expect(result.events.some((event) => event.type === "FallbackMoved" && event.unitId === "unit-3")).toBe(false);
+    expect(result.nextState.units["unit-3"]?.status.fallingBack).toBe(false);
+    expect(result.nextState.units["unit-4"]?.status.fallingBack).toBe(false);
+    expect(result.nextState.units["unit-4"]?.joinedToUnitId).toBe("unit-3");
+  });
+
+  test("casualty morale uses highest leadership from joined independent character", () => {
+    const rng = fixedRng([3, 4]);
+    const state = createInitialState(14015);
+    state.phase = "shooting";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-3", { x: 14, y: 10 });
+    setUnitPos(state, "unit-4", { x: 14.7, y: 10.2 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+    state.units["unit-4"].leadership = 10;
+    state.units["unit-4"].models = state.units["unit-4"].models.map((model) => ({ ...model, leadership: 10 }));
+    state.phaseStartModelsRemaining["unit-3"] = 20;
+    state.phaseStartModelsRemaining["unit-4"] = 1;
+    state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 14);
+    state.units["unit-3"].modelsRemaining = 14;
+
+    const endedPhase = applyAction(state, { type: "EndPhase" }, rng);
+    const morale = endedPhase.events.find(
+      (event): event is Extract<Event, { type: "MoraleTested" }> => event.type === "MoraleTested" && event.unitId === "unit-3"
+    );
+
+    expect(morale).toBeTruthy();
+    expect(morale?.trigger).toBe("casualties");
+    expect(morale?.leadership).toBe(10);
+    expect(morale?.passed).toBe(true);
+    expect(endedPhase.events.some((event) => event.type === "FallbackMoved" && event.unitId === "unit-3")).toBe(false);
+    expect(endedPhase.nextState.units["unit-3"]?.status.fallingBack).toBe(false);
+    expect(endedPhase.nextState.units["unit-4"]?.status.fallingBack).toBe(false);
+  });
+
   test("fleeing unit is destroyed when failed regroup fallback crosses table edge", () => {
     const rng = fixedRng([5, 5, 5, 5]);
     const state = createInitialState(34);
@@ -2171,11 +2377,12 @@ describe("determinism", () => {
     let state = createInitialState(188);
     state = applyAction(state, { type: "EndPhase" }, rng).nextState;
     state = applyAction(state, { type: "EndPhase" }, rng).nextState;
-    if (!state.units["unit-1"] || !state.units["unit-4"]) {
-      throw new Error("Expected unit-1 and unit-4 to exist.");
+    if (!state.units["unit-1"] || !state.units["unit-3"] || !state.units["unit-4"]) {
+      throw new Error("Expected unit-1, unit-3 and unit-4 to exist.");
     }
 
     setUnitPos(state, "unit-1", { x: 8, y: 8 });
+    setUnitPos(state, "unit-3", { x: 20, y: 20 });
     setUnitPos(state, "unit-4", { x: 12, y: 8 });
     state.board.features = [
       {
@@ -2205,6 +2412,101 @@ describe("determinism", () => {
     const movedLead = chargerAfter.models[0];
     expect(Math.abs(movedLead.pos.y - 8)).toBeGreaterThan(0.2);
     expect(modelEdgeDistanceToUnit(movedLead, targetAfter)).toBeLessThanOrEqual(0.02);
+  });
+
+  test("declare charge is illegal when another unit blocks all base-contact paths", () => {
+    const rng = createRng(189);
+    let state = createInitialState(189);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+
+    for (const unitId of ["unit-1", "unit-3", "unit-4"] as const) {
+      const unit = state.units[unitId];
+      if (!unit || !unit.models[0]) {
+        throw new Error(`Expected ${unitId} to exist.`);
+      }
+      unit.models = [{ ...unit.models[0], pos: { ...unit.models[0].pos } }];
+      unit.modelsRemaining = 1;
+      recenterUnitFromModels(state, unitId);
+    }
+
+    setUnitPos(state, "unit-1", { x: 8, y: 8 });
+    setUnitPos(state, "unit-4", { x: 12.5, y: 8 });
+    setUnitPos(state, "unit-3", { x: 10.3, y: 8 });
+
+    const blocker = state.units["unit-3"]?.models[0];
+    const chargerModel = state.units["unit-1"]?.models[0];
+    const targetModel = state.units["unit-4"]?.models[0];
+    if (!blocker || !chargerModel || !targetModel) {
+      throw new Error("Expected blocker, charger and target models.");
+    }
+    blocker.baseRadius = 1.6;
+    recenterUnitFromModels(state, "unit-3");
+
+    const edgeDistance =
+      Math.hypot(chargerModel.pos.x - targetModel.pos.x, chargerModel.pos.y - targetModel.pos.y) -
+      (chargerModel.baseRadius + targetModel.baseRadius);
+    expect(edgeDistance).toBeLessThan(6);
+
+    const legal = isActionLegal(state, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-4" });
+    expect(legal).toEqual({
+      ok: false,
+      reason: "No charging model can reach base contact without crossing blocking terrain or another unit."
+    });
+
+    const declared = applyAction(state, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-4" }, rng);
+    expect(declared.events[0]).toMatchObject({
+      type: "ActionRejected",
+      actionType: "DeclareCharge",
+      reason: "No charging model can reach base contact without crossing blocking terrain or another unit."
+    });
+  });
+
+  test("declare charge is illegal when blocking terrain leaves no base-contact path", () => {
+    const rng = createRng(190);
+    let state = createInitialState(190);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+
+    for (const unitId of ["unit-1", "unit-4"] as const) {
+      const unit = state.units[unitId];
+      if (!unit || !unit.models[0]) {
+        throw new Error(`Expected ${unitId} to exist.`);
+      }
+      unit.models = [{ ...unit.models[0], pos: { ...unit.models[0].pos } }];
+      unit.modelsRemaining = 1;
+      recenterUnitFromModels(state, unitId);
+    }
+
+    setUnitPos(state, "unit-1", { x: 8, y: 8 });
+    setUnitPos(state, "unit-4", { x: 12.5, y: 8 });
+    state.board.features = [
+      {
+        kind: "blocking",
+        rect: {
+          x: 9.2,
+          y: 0,
+          w: 1.8,
+          h: state.board.height
+        }
+      }
+    ];
+
+    const chargerModel = state.units["unit-1"]?.models[0];
+    const targetModel = state.units["unit-4"]?.models[0];
+    if (!chargerModel || !targetModel) {
+      throw new Error("Expected charger and target models.");
+    }
+    const edgeDistance =
+      Math.hypot(chargerModel.pos.x - targetModel.pos.x, chargerModel.pos.y - targetModel.pos.y) -
+      (chargerModel.baseRadius + targetModel.baseRadius);
+    expect(edgeDistance).toBeLessThan(6);
+
+    const legal = isActionLegal(state, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-4" });
+    expect(legal).toEqual({
+      ok: false,
+      reason: "No charging model can reach base contact without crossing blocking terrain or another unit."
+    });
   });
 
   test("end charge subphase applies 6-inch defender reaction move model-by-model", () => {

@@ -494,11 +494,18 @@ body,
   }
 }
 
-.floating-end-phase {
+.floating-phase-actions {
   position: fixed;
   right: 16px;
   bottom: calc(var(--hud-height) + 12px);
   z-index: 40;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.floating-auto-assign,
+.floating-end-phase {
   padding: 10px 16px;
   min-width: 136px;
   font-size: 14px;
@@ -557,9 +564,13 @@ body,
 }
 
 @media (max-width: 760px) {
-  .floating-end-phase {
+  .floating-phase-actions {
     right: 10px;
     bottom: calc(var(--hud-height) + 10px);
+  }
+
+  .floating-auto-assign,
+  .floating-end-phase {
     min-width: 124px;
     padding: 9px 12px;
     font-size: 13px;

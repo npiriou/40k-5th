@@ -14,6 +14,7 @@
 - MoveUnit action with validation
 - EndPhase transitions
 - Renderer shows ghost move + distance
+- Per-model movement layout resolves around blockers (non-rigid/"liquid" formation updates) with coherency and movement cap preserved
 - Unit tests for movement legality & determinism
 
 ### M2: Shooting playable
@@ -50,7 +51,7 @@
 
 ### M6: AI 
 - status: done
-- player can chose to play alone or vs AI
+- player can choose to play alone, vs AI, or AI vs AI spectator mode
 - run in Web Worker
 - just capable to play the game for now, dont need to be very smart
 - dont cheat

@@ -44,7 +44,7 @@ import {
   withUnitPosition,
   woundThreshold
 } from "./core-helpers";
-import { isActionLegal } from "./core-legality";
+import { isActionLegal, resolveMoveDestination } from "./core-legality";
 
 const MAX_PILE_IN_DISTANCE_INCHES = 6;
 const MAX_DEFENDER_REACTION_DISTANCE_INCHES = 6;
@@ -977,6 +977,35 @@ function joinedIndependentCharacterIds(unit: UnitState | undefined): string[] {
     return [];
   }
   return unit.joinedIndependentCharacterIds;
+}
+
+function joinedMoraleGroupUnitIds(state: GameState, unit: UnitState): string[] {
+  const hostId = resolveJoinedHostUnitId(state, unit.id);
+  const host = state.units[hostId];
+  if (!host || host.modelsRemaining <= 0) {
+    return [unit.id];
+  }
+  const ids = [host.id];
+  for (const icUnitId of joinedIndependentCharacterIds(host)) {
+    const ic = state.units[icUnitId];
+    if (!ic) {
+      continue;
+    }
+    ids.push(ic.id);
+  }
+  return ids;
+}
+
+function joinedMoraleGroupLeadership(state: GameState, unit: UnitState): number {
+  let best = unitLeadershipValue(unit);
+  for (const memberId of joinedMoraleGroupUnitIds(state, unit)) {
+    const member = state.units[memberId];
+    if (!member || member.modelsRemaining <= 0) {
+      continue;
+    }
+    best = Math.max(best, unitLeadershipValue(member));
+  }
+  return best;
 }
 
 function moveJoinedIndependentCharactersWithHost(
@@ -1962,7 +1991,7 @@ function finalizeSimplifiedMultipleCombat(
     }
 
     const moraleRoll = roll2D6(rng);
-    const effectiveLeadership = Math.max(2, unitLeadershipValue(loser) - margin);
+    const effectiveLeadership = Math.max(2, joinedMoraleGroupLeadership(nextState, loser) - margin);
     const passedMorale = moraleRoll.total <= effectiveLeadership;
     events.push({
       type: "MoraleTested",
@@ -2477,19 +2506,31 @@ function resolveCasualtyMoraleAtEndOfPhase(state: GameState, events: Event[], rn
     if (!unit || unit.modelsRemaining <= 0 || unit.status.fallingBack) {
       continue;
     }
+    if (unit.isIndependentCharacter && unit.joinedToUnitId) {
+      continue;
+    }
 
-    const phaseStartModels = state.phaseStartModelsRemaining[unitId] ?? unit.modelsRemaining;
+    const moraleGroupIds = joinedMoraleGroupUnitIds(state, unit);
+    const phaseStartModels = moraleGroupIds.reduce((sum, memberId) => {
+      const member = state.units[memberId];
+      const phaseStart = state.phaseStartModelsRemaining[memberId];
+      if (phaseStart !== undefined) {
+        return sum + phaseStart;
+      }
+      return sum + (member?.modelsRemaining ?? 0);
+    }, 0);
     if (phaseStartModels <= 0) {
       continue;
     }
-    const lossesThisPhase = Math.max(0, phaseStartModels - unit.modelsRemaining);
+    const currentModels = moraleGroupIds.reduce((sum, memberId) => sum + (state.units[memberId]?.modelsRemaining ?? 0), 0);
+    const lossesThisPhase = Math.max(0, phaseStartModels - currentModels);
     const moraleTriggerLosses = Math.max(1, Math.ceil(phaseStartModels * 0.25));
     if (lossesThisPhase < moraleTriggerLosses) {
       continue;
     }
 
     const moraleRoll = roll2D6(rng);
-    const leadership = unitLeadershipValue(unit);
+    const leadership = joinedMoraleGroupLeadership(state, unit);
     const passedMorale = moraleRoll.total <= leadership;
     events.push({
       type: "MoraleTested",
@@ -2668,9 +2709,12 @@ function runMovementPhaseStart(state: GameState, events: Event[], rng: RulesRng)
     if (unit.ownerId !== state.activePlayerId || !unit.status.fallingBack || unit.modelsRemaining <= 0) {
       continue;
     }
+    if (unit.isIndependentCharacter && unit.joinedToUnitId) {
+      continue;
+    }
 
     const regroup = roll2D6(rng);
-    const regroupLeadership = unitLeadershipValue(unit);
+    const regroupLeadership = joinedMoraleGroupLeadership(state, unit);
     const regroupPassed = regroup.total <= regroupLeadership;
     events.push({
       type: "RegroupTested",
@@ -2689,6 +2733,12 @@ function runMovementPhaseStart(state: GameState, events: Event[], rng: RulesRng)
           fallingBack: false
         }
       };
+      moveJoinedIndependentCharactersWithHost(
+        state,
+        unit,
+        state.units[unit.id] ?? unit,
+        { fallingBack: false, locked: false }
+      );
       events.push({ type: "Regrouped", unitId: unit.id });
       continue;
     }
@@ -3010,9 +3060,37 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       };
     }
 
-    const clampedTo = clampMoveDistance(unit.pos, action.to, MOVE_DISTANCE_CAP_INCHES);
-    const movedDistance = distance(unit.pos, clampedTo);
-    const movedUnit = moveUnit(unit, clampedTo);
+    const resolvedMove = resolveMoveDestination(nextState, action.unitId, action.to, {
+      maxDistance: MOVE_DISTANCE_CAP_INCHES,
+      enforceEnemyOneInchGap: true,
+      avoidBlockingTerrain: true
+    });
+    const resolvedModelsById = new Map((resolvedMove.models ?? []).map((model) => [model.id, model]));
+    const remappedModels = unit.models.map((model) => {
+      const resolved = resolvedModelsById.get(model.id);
+      return resolved
+        ? {
+            ...model,
+            pos: { ...resolved.pos }
+          }
+        : { ...model, pos: { ...model.pos } };
+    });
+    const recenteredMoved = withModelsAndRecenter(unit, remappedModels);
+    const movedDistance = distance(unit.pos, recenteredMoved.pos);
+    const movedUnit = {
+      ...recenteredMoved,
+      ...(unit.vehicleState
+        ? {
+            ...(facingFromTranslation(unit.pos, recenteredMoved.pos) !== null
+              ? { facingRadians: facingFromTranslation(unit.pos, recenteredMoved.pos) as number }
+              : {})
+          }
+        : {}),
+      status: {
+        ...unit.status,
+        hasMoved: true
+      }
+    };
     nextState.units[action.unitId] = unit.vehicleState
       ? {
           ...movedUnit,
@@ -3024,8 +3102,8 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       : movedUnit;
     const joinedIcIds = joinedIndependentCharacterIds(unit);
     if (joinedIcIds.length > 0) {
-      const dx = clampedTo.x - unit.pos.x;
-      const dy = clampedTo.y - unit.pos.y;
+      const dx = movedUnit.pos.x - unit.pos.x;
+      const dy = movedUnit.pos.y - unit.pos.y;
       for (const icUnitId of joinedIcIds) {
         const icUnit = nextState.units[icUnitId];
         if (!icUnit || icUnit.modelsRemaining <= 0) {
@@ -3060,12 +3138,12 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     }
     nextState.rngState = rng.getState();
 
-    events.push({ type: "DistanceMeasured", unitId: action.unitId, from: { ...unit.pos }, to: clampedTo, distance: movedDistance });
+    events.push({ type: "DistanceMeasured", unitId: action.unitId, from: { ...unit.pos }, to: { ...movedUnit.pos }, distance: movedDistance });
     events.push({
       type: "UnitMoved",
       unitId: action.unitId,
       from: { ...unit.pos },
-      to: clampedTo,
+      to: { ...movedUnit.pos },
       movedDistance
     });
     pushCoherencyEvent(events, nextState.units[action.unitId]);
@@ -3095,6 +3173,21 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         shotTargetUnitId: null
       }
     };
+    for (const icUnitId of joinedIndependentCharacterIds(unit)) {
+      const joinedIc = nextState.units[icUnitId];
+      if (!joinedIc || joinedIc.modelsRemaining <= 0) {
+        continue;
+      }
+      nextState.units[icUnitId] = {
+        ...joinedIc,
+        status: {
+          ...joinedIc.status,
+          hasRun: true,
+          hasShot: true,
+          shotTargetUnitId: null
+        }
+      };
+    }
     nextState.pendingAdvance = {
       unitId: unit.id,
       maxDistance: roll,
@@ -3124,6 +3217,8 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
 
     const clampedTo = clampMoveDistance(unit.pos, action.to, pending.maxDistance);
     const movedDistance = distance(unit.pos, clampedTo);
+    const dx = clampedTo.x - unit.pos.x;
+    const dy = clampedTo.y - unit.pos.y;
     const moved = withUnitPosition(unit, clampedTo);
     nextState.units[action.unitId] = {
       ...moved,
@@ -3143,6 +3238,40 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
           }
         : {})
     };
+    for (const icUnitId of joinedIndependentCharacterIds(unit)) {
+      const joinedIc = nextState.units[icUnitId];
+      if (!joinedIc || joinedIc.modelsRemaining <= 0) {
+        continue;
+      }
+      const movedIc = withUnitPosition(joinedIc, {
+        x: joinedIc.pos.x + dx,
+        y: joinedIc.pos.y + dy
+      });
+      nextState.units[icUnitId] = {
+        ...movedIc,
+        status: {
+          ...movedIc.status,
+          hasMoved: true,
+          hasRun: true,
+          hasShot: true,
+          shotTargetUnitId: null
+        }
+      };
+      events.push({
+        type: "DistanceMeasured",
+        unitId: icUnitId,
+        from: { ...joinedIc.pos },
+        to: { ...movedIc.pos },
+        distance: movedDistance
+      });
+      events.push({
+        type: "UnitMoved",
+        unitId: icUnitId,
+        from: { ...joinedIc.pos },
+        to: { ...movedIc.pos },
+        movedDistance
+      });
+    }
     nextState.pendingAdvance = null;
     nextState.rngState = rng.getState();
 
@@ -3161,6 +3290,9 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       movedDistance
     });
     pushCoherencyEvent(events, nextState.units[action.unitId]);
+    for (const icUnitId of joinedIndependentCharacterIds(unit)) {
+      pushCoherencyEvent(events, nextState.units[icUnitId]);
+    }
 
     return { nextState, events };
   }

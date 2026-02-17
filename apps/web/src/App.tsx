@@ -1,6 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PixiBoardRenderer } from "@aobr/renderer-pixi";
-import { applyAction, createInitialState, createRng, isActionLegal, type Action, type ActionResult, type Event, type GameState } from "@aobr/rules-core";
+import {
+  applyAction,
+  createInitialState,
+  createRng,
+  isActionLegal,
+  resolveMoveDestination,
+  type Action,
+  type ActionResult,
+  type Event,
+  type GameState
+} from "@aobr/rules-core";
 import type { AiWorkerDecision, AiWorkerRequest, AiWorkerResponse } from "./ai-worker-types";
 import {
   AI_ASSAULT_RESOLVE_BUFFER_MS,
@@ -27,7 +37,6 @@ import { extractAssaultRecap, extractShootingRecap, formatEventLine, type Assaul
 import {
   assaultSubphase,
   clampDestination,
-  clampMoveDestination,
   deploymentOrder,
   factionLabel,
   hasUnresolvedAssaultFight,
@@ -45,7 +54,7 @@ export function App() {
   const [humanPlayerId, setHumanPlayerId] = useState<"player-1" | "player-2">("player-1");
   const [selectedFaction, setSelectedFaction] = useState<"space_marines" | "orks">("space_marines");
   const [opponentMode, setOpponentMode] = useState<OpponentMode>("human");
-  const [aiPlayerId, setAiPlayerId] = useState<"player-1" | "player-2" | null>(null);
+  const [aiPlayerIds, setAiPlayerIds] = useState<Array<"player-1" | "player-2">>([]);
   const [aiThinking, setAiThinking] = useState(false);
   const [aiStatus, setAiStatus] = useState<string>("");
   const [aiScheduleTick, setAiScheduleTick] = useState(0);
@@ -80,7 +89,7 @@ export function App() {
   const aiWorkerRef = useRef<Worker | null>(null);
   const aiRequestIdRef = useRef(0);
   const aiBusyRef = useRef(false);
-  const aiPlayerIdRef = useRef<"player-1" | "player-2" | null>(aiPlayerId);
+  const aiPlayerIdsRef = useRef<Array<"player-1" | "player-2">>(aiPlayerIds);
   const aiNextActionAtRef = useRef(0);
   const aiCooldownTimerRef = useRef<number | null>(null);
   const selectedUnitIdRef = useRef<string | null>(state.selectedUnitId);
@@ -145,11 +154,60 @@ export function App() {
     return parts.join(" | ");
   };
 
+  const nextPendingWoundAllocationAction = (
+    localState: GameState
+  ): Extract<Action, { type: "AllocateWound" }> | null => {
+    const pending = localState.pendingWoundAllocation;
+    if (!pending) {
+      return null;
+    }
+
+    const allocationPool = pending.allocationPool
+      .filter((entry) => {
+        const unit = localState.units[entry.unitId];
+        return Boolean(unit && unit.models.some((model) => model.id === entry.modelId));
+      })
+      .slice()
+      .sort((a, b) => {
+        const unitOrder = a.unitId.localeCompare(b.unitId);
+        if (unitOrder !== 0) {
+          return unitOrder;
+        }
+        return a.modelId.localeCompare(b.modelId);
+      });
+
+    for (const entry of allocationPool) {
+      const action: Extract<Action, { type: "AllocateWound" }> = {
+        type: "AllocateWound",
+        targetId: entry.unitId,
+        modelId: entry.modelId
+      };
+      if (isActionLegal(localState, action).ok) {
+        return action;
+      }
+    }
+
+    return null;
+  };
+
+  const activeAiControllerId = (
+    localState: GameState = stateRef.current,
+    localMode: SceneMode = modeRef.current,
+    localAiPlayerIds: Array<"player-1" | "player-2"> = aiPlayerIdsRef.current
+  ): "player-1" | "player-2" | null => {
+    for (const playerId of localAiPlayerIds) {
+      if (computeAiActiveTurn(localState, localMode, playerId)) {
+        return playerId;
+      }
+    }
+    return null;
+  };
+
   const isAiActiveTurn = (
     localState: GameState = stateRef.current,
     localMode: SceneMode = modeRef.current,
-    localAiPlayerId: "player-1" | "player-2" | null = aiPlayerIdRef.current
-  ): boolean => computeAiActiveTurn(localState, localMode, localAiPlayerId);
+    localAiPlayerIds: Array<"player-1" | "player-2"> = aiPlayerIdsRef.current
+  ): boolean => activeAiControllerId(localState, localMode, localAiPlayerIds) !== null;
 
   const clearTopStepTimers = (): void => {
     for (const timer of topStepTimersRef.current) {
@@ -267,9 +325,14 @@ export function App() {
     setAssaultTransitionPending(false);
     const baseState = createInitialState(42);
     const playerId = selectedFaction === "space_marines" ? "player-1" : "player-2";
-    const aiId = opponentMode === "ai" ? (playerId === "player-1" ? "player-2" : "player-1") : null;
+    const aiIds: Array<"player-1" | "player-2"> =
+      opponentMode === "human"
+        ? []
+        : opponentMode === "ai"
+          ? [playerId === "player-1" ? "player-2" : "player-1"]
+          : ["player-1", "player-2"];
     setHumanPlayerId(playerId);
-    setAiPlayerId(aiId);
+    setAiPlayerIds(aiIds);
     setWinnerOwnerId(null);
     setEvents([]);
     setLastEvents([]);
@@ -283,7 +346,7 @@ export function App() {
       window.clearTimeout(aiCooldownTimerRef.current);
       aiCooldownTimerRef.current = null;
     }
-    const shouldAutoDeploy = deploymentMode === "auto" || opponentMode === "ai";
+    const shouldAutoDeploy = deploymentMode === "auto" || opponentMode !== "human";
     if (shouldAutoDeploy) {
       const deployed = autoDeploy(baseState);
       stateRef.current = deployed;
@@ -376,8 +439,8 @@ export function App() {
   }, [assaultWoundAllocationTransitionPending]);
 
   useEffect(() => {
-    aiPlayerIdRef.current = aiPlayerId;
-  }, [aiPlayerId]);
+    aiPlayerIdsRef.current = aiPlayerIds;
+  }, [aiPlayerIds]);
 
   useEffect(() => {
     deploymentQueueRef.current = deploymentQueue;
@@ -409,7 +472,7 @@ export function App() {
   }, [deploymentIndex]);
 
   useEffect(() => {
-    if (!isAiActiveTurn(state, mode, aiPlayerId)) {
+    if (!isAiActiveTurn(state, mode, aiPlayerIds)) {
       setAiThinking(false);
       aiBusyRef.current = false;
       aiNextActionAtRef.current = 0;
@@ -418,7 +481,7 @@ export function App() {
         aiCooldownTimerRef.current = null;
       }
     }
-  }, [aiPlayerId, mode, state]);
+  }, [aiPlayerIds, mode, state]);
 
   useEffect(() => {
     if (mode !== "battle") {
@@ -795,7 +858,8 @@ export function App() {
   }, [applyAiDecision]);
 
   useEffect(() => {
-    if (!isAiActiveTurn(state, mode, aiPlayerId)) {
+    const aiControllerId = activeAiControllerId(state, mode, aiPlayerIds);
+    if (!aiControllerId) {
       return;
     }
     if (
@@ -824,7 +888,7 @@ export function App() {
       aiCooldownTimerRef.current = null;
     }
     const worker = aiWorkerRef.current;
-    if (!worker || !aiPlayerId) {
+    if (!worker) {
       return;
     }
 
@@ -835,12 +899,12 @@ export function App() {
     const request: AiWorkerRequest = {
       type: "choose_action",
       requestId,
-      playerId: aiPlayerId,
+      playerId: aiControllerId,
       state
     };
     worker.postMessage(request);
   }, [
-    aiPlayerId,
+    aiPlayerIds,
     assaultTransitionPending,
     assaultWoundAllocationTransitionPending,
     chargeResolvePending,
@@ -864,7 +928,7 @@ export function App() {
       return;
     }
     const currentState = stateRef.current;
-    if (isAiActiveTurn(currentState, modeRef.current, aiPlayerIdRef.current)) {
+    if (isAiActiveTurn(currentState, modeRef.current, aiPlayerIdsRef.current)) {
       return;
     }
     const clickedUnit = currentState.units[unitId];
@@ -1120,7 +1184,7 @@ export function App() {
           if (modeRef.current !== "battle") {
             return;
           }
-          if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdRef.current)) {
+          if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdsRef.current)) {
             return;
           }
           if (
@@ -1144,8 +1208,11 @@ export function App() {
             if (!current) {
               return;
             }
-            const clamped = clampMoveDestination(current.pos, point);
-            queueMove(selected, clamped);
+            const resolved = resolveMoveDestination(stateRef.current, selected, point, {
+              enforceEnemyOneInchGap: true,
+              avoidBlockingTerrain: true
+            });
+            queueMove(selected, resolved.to);
             return;
           }
 
@@ -1180,7 +1247,7 @@ export function App() {
           if (modeRef.current !== "battle") {
             return;
           }
-          if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdRef.current)) {
+          if (isAiActiveTurn(stateRef.current, modeRef.current, aiPlayerIdsRef.current)) {
             return;
           }
           if (rendererAnimationsPendingRef.current || assaultWoundAllocationTransitionRef.current) {
@@ -1287,7 +1354,8 @@ export function App() {
           : "player-2";
   const activeFaction = factionLabel(themeOwnerId);
   const hudThemeClass = activeFaction === "Space Marines" ? "theme-marines" : activeFaction === "Orks" ? "theme-orks" : "";
-  const aiTurn = isAiActiveTurn(state, mode, aiPlayerId);
+  const activeAiPlayerId = activeAiControllerId(state, mode, aiPlayerIds);
+  const aiTurn = activeAiPlayerId !== null;
   const assaultStep = assaultSubphase(state);
   const pendingWoundDetailLabel = state.pendingWoundAllocation ? pendingWoundDetail(state.pendingWoundAllocation, state) : null;
   const pendingLabel = state.pendingWoundAllocation
@@ -1309,7 +1377,11 @@ export function App() {
             : assaultTransitionPending
               ? "Resolving defender reaction..."
             : null;
-  const aiActivityLabel = aiTurn ? (aiThinking ? "AI thinking..." : aiStatus || "AI acting") : null;
+  const aiActivityLabel = aiTurn
+    ? aiThinking
+      ? `AI (${factionLabel(activeAiPlayerId)}) thinking...`
+      : aiStatus || `AI (${factionLabel(activeAiPlayerId)}) acting`
+    : null;
   const selectedStatus = selectedUnit
     ? [
         selectedUnit.status.fallingBack ? "Falling Back" : null,
@@ -1376,8 +1448,26 @@ export function App() {
     : selectedUnit.status.hasRun
       ? "This unit advanced in shooting and cannot charge this assault phase."
       : chargeActionDisabled
-        ? "Charge currently unavailable."
-        : "Select an enemy unit on the board to declare charge.";
+      ? "Charge currently unavailable."
+      : "Select an enemy unit on the board to declare charge.";
+  const nextWoundAllocationAction = nextPendingWoundAllocationAction(state);
+  const autoAssignWoundsDisabled =
+    mode !== "battle" ||
+    !state.pendingWoundAllocation ||
+    !nextWoundAllocationAction ||
+    aiTurn ||
+    rendererAnimationsPending ||
+    shootingResolvePending ||
+    movementResolvePending ||
+    chargeResolvePending ||
+    meleeResolvePending ||
+    assaultTransitionPending ||
+    assaultWoundAllocationTransitionPending;
+  const autoAssignWoundsHint = !state.pendingWoundAllocation
+    ? "No pending wounds to assign."
+    : autoAssignWoundsDisabled
+      ? "Wound assignment is temporarily unavailable."
+      : "Apply all remaining wound allocations in deterministic legal order.";
   const unresolvedAssaultFight = hasUnresolvedAssaultFight(state);
   const hasRemainingPhaseActions = useMemo((): boolean => {
     if (mode !== "battle") {
@@ -1571,6 +1661,27 @@ export function App() {
     setEvents((prevEvents) => [`Charge primed: click an enemy unit to declare target.`, ...prevEvents].slice(0, 10));
   };
 
+  const handleAutoAssignWoundsClick = (): void => {
+    if (autoAssignWoundsDisabled) {
+      return;
+    }
+
+    let guard = 0;
+    while (guard < 512) {
+      const action = nextPendingWoundAllocationAction(stateRef.current);
+      if (!action) {
+        return;
+      }
+      const result = dispatch(action);
+      if (result.events.some((event) => event.type === "ActionRejected")) {
+        return;
+      }
+      guard += 1;
+    }
+
+    setEvents((prevEvents) => ["Auto-assign wounds stopped: safety guard reached.", ...prevEvents].slice(0, 10));
+  };
+
   const handleEndPhaseClick = (): void => {
     if (endPhaseDisabled) {
       return;
@@ -1617,13 +1728,26 @@ export function App() {
 
   return (
     <div className={`app-shell ${hudThemeClass}`}>
-      <button
-        className={`phase-button floating-end-phase${endPhaseButtonShouldShine ? " phase-button-shiny" : ""}`}
-        onClick={handleEndPhaseClick}
-        disabled={endPhaseDisabled}
-      >
-        {endPhaseButtonLabel}
-      </button>
+      <div className="floating-phase-actions">
+        {mode === "battle" && state.pendingWoundAllocation ? (
+          <button
+            type="button"
+            className="phase-button floating-auto-assign"
+            onClick={handleAutoAssignWoundsClick}
+            disabled={autoAssignWoundsDisabled}
+            title={autoAssignWoundsHint}
+          >
+            Auto-Assign Wounds
+          </button>
+        ) : null}
+        <button
+          className={`phase-button floating-end-phase${endPhaseButtonShouldShine ? " phase-button-shiny" : ""}`}
+          onClick={handleEndPhaseClick}
+          disabled={endPhaseDisabled}
+        >
+          {endPhaseButtonLabel}
+        </button>
+      </div>
       <header className="top-banner">
         <div className="top-banner-turn">{mode === "battle" ? `Turn ${state.turnNumber}` : mode === "deploy" ? "Deployment" : "Setup"}</div>
         <div className="top-banner-main">
@@ -1649,6 +1773,7 @@ export function App() {
               <select
                 value={selectedFaction}
                 onChange={(event) => setSelectedFaction(event.target.value as "space_marines" | "orks")}
+                disabled={opponentMode === "ai_vs_ai"}
               >
                 <option value="space_marines">Space Marines</option>
                 <option value="orks">Orks</option>
@@ -1659,6 +1784,7 @@ export function App() {
               <select value={opponentMode} onChange={(event) => setOpponentMode(event.target.value as OpponentMode)}>
                 <option value="human">Human (Play both sides)</option>
                 <option value="ai">AI (Web Worker)</option>
+                <option value="ai_vs_ai">AI vs AI (Web Worker)</option>
               </select>
             </label>
             <label>
@@ -1666,13 +1792,14 @@ export function App() {
               <select
                 value={deploymentMode}
                 onChange={(event) => setDeploymentMode(event.target.value as DeploymentMode)}
-                disabled={opponentMode === "ai"}
+                disabled={opponentMode !== "human"}
               >
                 <option value="auto">Auto</option>
                 <option value="p1p2">P1 then P2</option>
               </select>
             </label>
-            {opponentMode === "ai" ? <small>AI games currently use auto deployment.</small> : null}
+            {opponentMode === "ai" ? <small>AI opponent games currently use auto deployment.</small> : null}
+            {opponentMode === "ai_vs_ai" ? <small>AI controls both teams and uses auto deployment.</small> : null}
             <button className="phase-button" onClick={startMatch}>
               Start Battle
             </button>
@@ -1694,7 +1821,7 @@ export function App() {
                 setDeployedUnitIds([]);
                 setDeploymentQueue([]);
                 setDeploymentIndex(0);
-                setAiPlayerId(null);
+                setAiPlayerIds([]);
                 setAiThinking(false);
                 setAiStatus("");
                 aiNextActionAtRef.current = 0;
@@ -2028,7 +2155,7 @@ export function App() {
           <div>Phase: {mode === "battle" ? state.phase : mode}</div>
           {mode === "battle" && state.phase === "assault" ? <div>Assault Subphase: {assaultStep.replaceAll("_", " ")}</div> : null}
           <div>Step: {mode === "battle" ? state.step : "-"}</div>
-          <div>Controller: {aiTurn ? "AI" : "Human"}</div>
+          <div>Controller: {aiTurn ? `AI (${factionLabel(activeAiPlayerId)})` : "Human"}</div>
           <div>Unit: {selectedStatus.length > 0 ? selectedStatus.join(", ") : "Ready"}</div>
           {pendingLabel ? <div className="pending-label">{pendingLabel}</div> : null}
           {aiActivityLabel ? <div className="pending-label">{aiActivityLabel}</div> : null}

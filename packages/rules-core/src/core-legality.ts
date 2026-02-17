@@ -1,7 +1,8 @@
 import { distance } from "@aobr/shared";
-import type { Action, ActionLegalResult, GameState } from "./types";
+import type { Action, ActionLegalResult, GameState, ModelState } from "./types";
 import {
   MAX_CHARGE_DISTANCE_INCHES,
+  MODEL_COHERENCY_LINK_INCHES,
   MOVE_DISTANCE_CAP_INCHES,
   activeModels,
   chargeTargetGroupUnit,
@@ -10,11 +11,30 @@ import {
   minModelEdgeDistance,
   hasLineOfSight,
   isFinitePoint,
+  lineIntersectsRect,
   normalizeActionForJoinedIndependentCharacters,
   resolveJoinedHostUnitId,
   shotCountForAttackModelsVsTarget,
   withUnitPosition
 } from "./core-helpers";
+
+const MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS = [0, 15, -15, 30, -30, 45, -45, 60, -60, 90, -90, 120, -120, 150, -150, 180].map(
+  (degrees) => (degrees * Math.PI) / 180
+);
+const MOVE_DESTINATION_ANCHOR_OFFSETS_RADIANS = [0, 30, -30, 60, -60, 90, -90, 180].map((degrees) => (degrees * Math.PI) / 180);
+
+export interface ResolveMoveDestinationOptions {
+  maxDistance?: number;
+  enforceEnemyOneInchGap?: boolean;
+  avoidBlockingTerrain?: boolean;
+}
+
+export interface ResolvedMoveDestination {
+  to: { x: number; y: number };
+  adjusted: boolean;
+  legal: boolean;
+  models?: ModelState[];
+}
 
 function isIndependentCharacterUnit(state: GameState, unitId: string): boolean {
   const unit = state.units[unitId];
@@ -86,21 +106,178 @@ function modelEdgeDistance(
   return distance(a, b) - (a.baseRadius + b.baseRadius);
 }
 
+function isInsideBoard(state: GameState, point: { x: number; y: number }): boolean {
+  return point.x >= 0 && point.y >= 0 && point.x <= state.board.width && point.y <= state.board.height;
+}
+
+function contactRingCandidates(
+  anchor: ModelState,
+  movingModel: ModelState,
+  sampleCount = 24
+): Array<{ x: number; y: number }> {
+  const radius = anchor.baseRadius + movingModel.baseRadius;
+  const baseAngle = Math.atan2(movingModel.pos.y - anchor.pos.y, movingModel.pos.x - anchor.pos.x);
+  const candidates: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < sampleCount; i += 1) {
+    const angle = baseAngle + (Math.PI * 2 * i) / sampleCount;
+    candidates.push({
+      x: anchor.pos.x + Math.cos(angle) * radius,
+      y: anchor.pos.y + Math.sin(angle) * radius
+    });
+  }
+  return candidates;
+}
+
+function pathOverlapsModel(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  movingRadius: number,
+  otherModel: ModelState
+): boolean {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq <= 1e-9) {
+    return false;
+  }
+  const t = ((otherModel.pos.x - from.x) * dx + (otherModel.pos.y - from.y) * dy) / lengthSq;
+  if (t <= 1e-6 || t >= 1 - 1e-6) {
+    return false;
+  }
+  const closest = {
+    x: from.x + dx * t,
+    y: from.y + dy * t
+  };
+  return distance(closest, otherModel.pos) < movingRadius + otherModel.baseRadius - 1e-6;
+}
+
+function overlapsAnyOtherUnitModel(
+  state: GameState,
+  movingModel: ModelState,
+  to: { x: number; y: number },
+  ignoredUnitIds: Set<string>
+): boolean {
+  for (const otherUnit of Object.values(state.units)) {
+    if (ignoredUnitIds.has(otherUnit.id) || otherUnit.modelsRemaining <= 0) {
+      continue;
+    }
+    for (const otherModel of activeModels(otherUnit)) {
+      if (distance(to, otherModel.pos) < movingModel.baseRadius + otherModel.baseRadius - 1e-6) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasClearChargePath(
+  state: GameState,
+  movingModel: ModelState,
+  to: { x: number; y: number },
+  ignoredUnitIds: Set<string>
+): boolean {
+  const from = movingModel.pos;
+  if (distance(from, to) <= 1e-6) {
+    return true;
+  }
+
+  for (const feature of state.board.features) {
+    if (feature.kind !== "blocking") {
+      continue;
+    }
+    const expandedRect = {
+      x: feature.rect.x - movingModel.baseRadius,
+      y: feature.rect.y - movingModel.baseRadius,
+      w: feature.rect.w + movingModel.baseRadius * 2,
+      h: feature.rect.h + movingModel.baseRadius * 2
+    };
+    if (lineIntersectsRect(from, to, expandedRect)) {
+      return false;
+    }
+  }
+
+  for (const otherUnit of Object.values(state.units)) {
+    if (ignoredUnitIds.has(otherUnit.id) || otherUnit.modelsRemaining <= 0) {
+      continue;
+    }
+    for (const otherModel of activeModels(otherUnit)) {
+      if (pathOverlapsModel(from, to, movingModel.baseRadius, otherModel)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function hasAnyChargingModelPathToBaseContact(
+  state: GameState,
+  charger: GameState["units"][string],
+  target: GameState["units"][string]
+): boolean {
+  const ignoredUnitIds = new Set<string>([charger.id, target.id, ...joinedIndependentCharacterIds(target)]);
+  const chargingModels = activeModels(charger).slice().sort((a, b) => a.id.localeCompare(b.id));
+  const targetModels = activeModels(target).slice().sort((a, b) => a.id.localeCompare(b.id));
+  for (const chargingModel of chargingModels) {
+    for (const targetModel of targetModels) {
+      const destinations = contactRingCandidates(targetModel, chargingModel);
+      for (const destination of destinations) {
+        if (!isInsideBoard(state, destination)) {
+          continue;
+        }
+        if (distance(chargingModel.pos, destination) > MAX_CHARGE_DISTANCE_INCHES + 1e-6) {
+          continue;
+        }
+        if (overlapsAnyOtherUnitModel(state, chargingModel, destination, ignoredUnitIds)) {
+          continue;
+        }
+        if (!hasClearChargePath(state, chargingModel, destination, ignoredUnitIds)) {
+          continue;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function modelAllocationKey(unitId: string, modelId: string): string {
   return `${unitId}::${modelId}`;
+}
+
+function circleIntersectsRect(
+  center: { x: number; y: number },
+  radius: number,
+  rect: { x: number; y: number; w: number; h: number }
+): boolean {
+  const closestX = Math.max(rect.x, Math.min(center.x, rect.x + rect.w));
+  const closestY = Math.max(rect.y, Math.min(center.y, rect.y + rect.h));
+  return Math.hypot(center.x - closestX, center.y - closestY) < radius - 1e-6;
 }
 
 function validateNoOverlapAndEnemyGap(
   state: GameState,
   movedUnitId: string,
   movedTo: { x: number; y: number },
-  enforceEnemyOneInchGap: boolean
+  enforceEnemyOneInchGap: boolean,
+  avoidBlockingTerrain = false
 ): ActionLegalResult {
   const unit = state.units[movedUnitId];
   if (!unit) {
     return { ok: false, reason: "Unit does not exist." };
   }
   const moved = withUnitPosition(unit, movedTo);
+  if (avoidBlockingTerrain) {
+    for (const feature of state.board.features) {
+      if (feature.kind !== "blocking") {
+        continue;
+      }
+      for (const movedModel of activeModels(moved)) {
+        if (circleIntersectsRect(movedModel.pos, movedModel.baseRadius, feature.rect)) {
+          return { ok: false, reason: "Move would overlap blocking terrain." };
+        }
+      }
+    }
+  }
   for (const other of Object.values(state.units)) {
     if (other.id === moved.id || other.modelsRemaining <= 0) {
       continue;
@@ -130,6 +307,417 @@ function validateNoOverlapAndEnemyGap(
     }
   }
   return { ok: true };
+}
+
+interface MoveLayoutModel {
+  id: string;
+  baseRadius: number;
+  startPos: { x: number; y: number };
+  desiredPos: { x: number; y: number };
+}
+
+interface PlacedMoveModel {
+  id: string;
+  baseRadius: number;
+  pos: { x: number; y: number };
+}
+
+interface StaticObstacleModel {
+  pos: { x: number; y: number };
+  baseRadius: number;
+  enemy: boolean;
+}
+
+function pointKey(point: { x: number; y: number }): string {
+  return `${point.x.toFixed(4)}:${point.y.toFixed(4)}`;
+}
+
+function averagePoint(points: Array<{ x: number; y: number }>): { x: number; y: number } {
+  if (points.length === 0) {
+    return { x: 0, y: 0 };
+  }
+  const total = points.reduce(
+    (acc, point) => ({
+      x: acc.x + point.x,
+      y: acc.y + point.y
+    }),
+    { x: 0, y: 0 }
+  );
+  return {
+    x: total.x / points.length,
+    y: total.y / points.length
+  };
+}
+
+function collectModelMoveCandidates(model: MoveLayoutModel, placed: PlacedMoveModel[], maxDistance: number): Array<{ x: number; y: number }> {
+  const candidates: Array<{ x: number; y: number }> = [];
+  const seen = new Set<string>();
+  const push = (point: { x: number; y: number }): void => {
+    const key = pointKey(point);
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    candidates.push(point);
+  };
+
+  const baseAngle = Math.atan2(model.desiredPos.y - model.startPos.y, model.desiredPos.x - model.startPos.x);
+  push({ ...model.desiredPos });
+  for (let factor = 1; factor >= 0; factor -= 0.2) {
+    push({
+      x: model.startPos.x + (model.desiredPos.x - model.startPos.x) * factor,
+      y: model.startPos.y + (model.desiredPos.y - model.startPos.y) * factor
+    });
+  }
+  const localSearchRadius = Math.min(maxDistance, 1.5);
+  for (let ring = 0.5; ring <= localSearchRadius + 1e-6; ring += 0.5) {
+    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+      const angle = baseAngle + offset;
+      push({
+        x: model.desiredPos.x + Math.cos(angle) * ring,
+        y: model.desiredPos.y + Math.sin(angle) * ring
+      });
+    }
+  }
+  for (let ring = maxDistance; ring >= 0; ring -= 1) {
+    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+      const angle = baseAngle + offset;
+      push({
+        x: model.startPos.x + Math.cos(angle) * ring,
+        y: model.startPos.y + Math.sin(angle) * ring
+      });
+    }
+  }
+
+  const anchorSources =
+    placed.length <= 4
+      ? placed
+      : placed
+          .slice()
+          .sort(
+            (a, b) =>
+              distance(a.pos, model.desiredPos) - distance(b.pos, model.desiredPos) ||
+              a.id.localeCompare(b.id)
+          )
+          .slice(0, 4);
+  for (const anchor of anchorSources) {
+    const anchorRing = anchor.baseRadius + model.baseRadius + 0.02;
+    const anchorAngle = Math.atan2(model.desiredPos.y - anchor.pos.y, model.desiredPos.x - anchor.pos.x);
+    for (const offset of MOVE_DESTINATION_ANCHOR_OFFSETS_RADIANS) {
+      const angle = anchorAngle + offset;
+      push({
+        x: anchor.pos.x + Math.cos(angle) * anchorRing,
+        y: anchor.pos.y + Math.sin(angle) * anchorRing
+      });
+    }
+  }
+
+  push({ ...model.startPos });
+  return candidates;
+}
+
+function resolveMoveLayoutForCenter(
+  state: GameState,
+  unitId: string,
+  center: { x: number; y: number },
+  options: Required<ResolveMoveDestinationOptions>,
+  ignoredUnitIds: Set<string>
+): PlacedMoveModel[] | null {
+  const unit = state.units[unitId];
+  if (!unit) {
+    return null;
+  }
+  const maxDistance = options.maxDistance;
+  const blockingRects = options.avoidBlockingTerrain
+    ? state.board.features.filter((feature) => feature.kind === "blocking").map((feature) => feature.rect)
+    : [];
+  const staticObstacles: StaticObstacleModel[] = [];
+  for (const otherUnit of Object.values(state.units)) {
+    if (ignoredUnitIds.has(otherUnit.id) || otherUnit.modelsRemaining <= 0) {
+      continue;
+    }
+    const enemy = otherUnit.ownerId !== unit.ownerId;
+    for (const otherModel of activeModels(otherUnit)) {
+      staticObstacles.push({
+        pos: otherModel.pos,
+        baseRadius: otherModel.baseRadius,
+        enemy
+      });
+    }
+  }
+  const planned = unit.models.map(
+    (model): MoveLayoutModel => ({
+      id: model.id,
+      baseRadius: model.baseRadius,
+      startPos: { ...model.pos },
+      desiredPos: {
+        x: model.pos.x + (center.x - unit.pos.x),
+        y: model.pos.y + (center.y - unit.pos.y)
+      }
+    })
+  );
+  const plannedById = new Map(planned.map((model) => [model.id, model]));
+
+  const canPlace = (model: MoveLayoutModel, candidate: { x: number; y: number }, placed: PlacedMoveModel[]): boolean => {
+    if (distance(model.startPos, candidate) > maxDistance + 1e-6) {
+      return false;
+    }
+    if (candidate.x < 0 || candidate.y < 0 || candidate.x > state.board.width || candidate.y > state.board.height) {
+      return false;
+    }
+    if (unit.models.length > 1) {
+      const placedIds = new Set(placed.map((entry) => entry.id));
+      const coherentWithPlaced = placed.some((other) => distance(candidate, other.pos) <= MODEL_COHERENCY_LINK_INCHES + 1e-6);
+      const coherentWithPending = planned.some(
+        (other) =>
+          other.id !== model.id &&
+          !placedIds.has(other.id) &&
+          distance(candidate, other.desiredPos) <= MODEL_COHERENCY_LINK_INCHES + 1e-6
+      );
+      const coherent = coherentWithPlaced || coherentWithPending;
+      if (!coherent) {
+        return false;
+      }
+    }
+    for (const placedModel of placed) {
+      const minDistance = model.baseRadius + placedModel.baseRadius;
+      if (distance(candidate, placedModel.pos) < minDistance - 1e-6) {
+        return false;
+      }
+    }
+    for (const rect of blockingRects) {
+      if (circleIntersectsRect(candidate, model.baseRadius, rect)) {
+        return false;
+      }
+    }
+    for (const obstacle of staticObstacles) {
+      const minDistance = model.baseRadius + obstacle.baseRadius;
+      const centerDistance = distance(candidate, obstacle.pos);
+      if (centerDistance < minDistance - 1e-6) {
+        return false;
+      }
+      if (options.enforceEnemyOneInchGap && obstacle.enemy && centerDistance - minDistance < 1 - 1e-6) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const placeWithOrder = (order: MoveLayoutModel[]): PlacedMoveModel[] | null => {
+    const placed: PlacedMoveModel[] = [];
+    for (const model of order) {
+      const candidates = collectModelMoveCandidates(model, placed, maxDistance);
+      let best: { x: number; y: number } | null = null;
+      let bestDesiredGap = Number.POSITIVE_INFINITY;
+      for (const candidate of candidates) {
+        if (!canPlace(model, candidate, placed)) {
+          continue;
+        }
+        const desiredGap = distance(candidate, model.desiredPos);
+        if (
+          desiredGap < bestDesiredGap - 1e-6 ||
+          (Math.abs(desiredGap - bestDesiredGap) <= 1e-6 &&
+            (best === null || candidate.x < best.x || (Math.abs(candidate.x - best.x) <= 1e-6 && candidate.y < best.y)))
+        ) {
+          best = candidate;
+          bestDesiredGap = desiredGap;
+        }
+      }
+      if (!best) {
+        return null;
+      }
+      placed.push({ id: model.id, baseRadius: model.baseRadius, pos: best });
+    }
+    return placed;
+  };
+
+  const centerOrder = planned
+    .slice()
+    .sort(
+      (a, b) =>
+        distance(a.desiredPos, center) - distance(b.desiredPos, center) ||
+        a.id.localeCompare(b.id)
+    );
+  const idOrder = planned.slice().sort((a, b) => a.id.localeCompare(b.id));
+  const placed = placeWithOrder(centerOrder) ?? placeWithOrder(idOrder);
+  if (!placed) {
+    return null;
+  }
+
+  const byId = new Map(placed.map((model) => [model.id, model]));
+  return unit.models.map((model) => {
+    const resolved = byId.get(model.id);
+    const fallback = plannedById.get(model.id);
+    return resolved ?? { id: model.id, baseRadius: model.baseRadius, pos: { ...(fallback?.startPos ?? model.pos) } };
+  });
+}
+
+/**
+ * Resolves a requested move destination to the nearest legal endpoint within the unit's move allowance.
+ * The search is deterministic and also computes per-model placement used for "liquid" movement previews.
+ */
+export function resolveMoveDestination(
+  state: GameState,
+  requestedUnitId: string,
+  requestedTo: { x: number; y: number },
+  options: ResolveMoveDestinationOptions = {}
+): ResolvedMoveDestination {
+  const unitId = resolveJoinedHostUnitId(state, requestedUnitId);
+  const unit = state.units[unitId];
+  if (!unit) {
+    return { to: { ...requestedTo }, adjusted: false, legal: false };
+  }
+  if (!isFinitePoint(requestedTo)) {
+    return {
+      to: { ...unit.pos },
+      adjusted: true,
+      legal: true,
+      models: unit.models.map((model) => ({ ...model, pos: { ...model.pos } }))
+    };
+  }
+
+  const resolvedOptions: Required<ResolveMoveDestinationOptions> = {
+    maxDistance: options.maxDistance ?? MOVE_DISTANCE_CAP_INCHES,
+    enforceEnemyOneInchGap: options.enforceEnemyOneInchGap ?? true,
+    avoidBlockingTerrain: options.avoidBlockingTerrain ?? true
+  };
+  const clampedTo = clampMoveDistance(unit.pos, requestedTo, resolvedOptions.maxDistance);
+  const directPlacementCheck = validateNoOverlapAndEnemyGap(
+    state,
+    unitId,
+    clampedTo,
+    resolvedOptions.enforceEnemyOneInchGap,
+    resolvedOptions.avoidBlockingTerrain
+  );
+  if (directPlacementCheck.ok) {
+    const dx = clampedTo.x - unit.pos.x;
+    const dy = clampedTo.y - unit.pos.y;
+    return {
+      to: { ...clampedTo },
+      adjusted: false,
+      legal: true,
+      models: unit.models.map((model) => ({
+        ...model,
+        pos: {
+          x: model.pos.x + dx,
+          y: model.pos.y + dy
+        }
+      }))
+    };
+  }
+
+  const ignoredUnitIds = new Set<string>([unit.id]);
+  for (const joinedIcId of joinedIndependentCharacterIds(unit)) {
+    ignoredUnitIds.add(joinedIcId);
+  }
+  if (unit.joinedToUnitId) {
+    ignoredUnitIds.add(unit.joinedToUnitId);
+  }
+
+  const centerCandidates: Array<{ x: number; y: number }> = [];
+  const seen = new Set<string>();
+  const pushCenterCandidate = (candidate: { x: number; y: number }): void => {
+    const key = pointKey(candidate);
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    centerCandidates.push(candidate);
+  };
+  pushCenterCandidate(clampedTo);
+  pushCenterCandidate({
+    x: Math.max(0, Math.min(state.board.width, clampedTo.x)),
+    y: Math.max(0, Math.min(state.board.height, clampedTo.y))
+  });
+  const baseAngle = Math.atan2(clampedTo.y - unit.pos.y, clampedTo.x - unit.pos.x);
+  for (let factor = 0.95; factor >= 0; factor -= 0.05) {
+    pushCenterCandidate({
+      x: unit.pos.x + (clampedTo.x - unit.pos.x) * factor,
+      y: unit.pos.y + (clampedTo.y - unit.pos.y) * factor
+    });
+  }
+  const localSearchRadius = Math.min(resolvedOptions.maxDistance, 1.5);
+  for (let ring = 0.5; ring <= localSearchRadius + 1e-6; ring += 0.5) {
+    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+      const angle = baseAngle + offset;
+      pushCenterCandidate({
+        x: clampedTo.x + Math.cos(angle) * ring,
+        y: clampedTo.y + Math.sin(angle) * ring
+      });
+    }
+  }
+  for (let ring = resolvedOptions.maxDistance; ring >= 0; ring -= 1) {
+    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+      const angle = baseAngle + offset;
+      pushCenterCandidate({
+        x: unit.pos.x + Math.cos(angle) * ring,
+        y: unit.pos.y + Math.sin(angle) * ring
+      });
+    }
+  }
+  pushCenterCandidate({ ...unit.pos });
+
+  let best:
+    | {
+        to: { x: number; y: number };
+        placed: PlacedMoveModel[];
+        cursorGap: number;
+        moveDistance: number;
+      }
+    | null = null;
+  for (const centerCandidate of centerCandidates) {
+    const placed = resolveMoveLayoutForCenter(state, unitId, centerCandidate, resolvedOptions, ignoredUnitIds);
+    if (!placed) {
+      continue;
+    }
+    const center = averagePoint(placed.map((model) => model.pos));
+    const cursorGap = distance(center, clampedTo);
+    const moveDistance = distance(center, unit.pos);
+    if (
+      best === null ||
+      cursorGap < best.cursorGap - 1e-6 ||
+      (Math.abs(cursorGap - best.cursorGap) <= 1e-6 &&
+        (moveDistance > best.moveDistance + 1e-6 ||
+          (Math.abs(moveDistance - best.moveDistance) <= 1e-6 &&
+            (center.x < best.to.x || (Math.abs(center.x - best.to.x) <= 1e-6 && center.y < best.to.y)))))
+    ) {
+      best = {
+        to: center,
+        placed,
+        cursorGap,
+        moveDistance
+      };
+    }
+    if (best && best.cursorGap <= 0.05) {
+      break;
+    }
+  }
+
+  if (!best) {
+    const noMoveLegal = distance(clampedTo, unit.pos) <= 1e-6;
+    return {
+      to: { ...unit.pos },
+      adjusted: distance(unit.pos, clampedTo) > 1e-6,
+      legal: noMoveLegal,
+      models: unit.models.map((model) => ({ ...model, pos: { ...model.pos } }))
+    };
+  }
+
+  const placedById = new Map(best.placed.map((model) => [model.id, model]));
+  const resolvedModels = unit.models.map((model) => {
+    const placed = placedById.get(model.id);
+    return {
+      ...model,
+      pos: placed ? { ...placed.pos } : { ...model.pos }
+    };
+  });
+  const movedDistance = distance(best.to, unit.pos);
+  return {
+    to: { ...best.to },
+    adjusted: distance(best.to, clampedTo) > 1e-6,
+    legal: movedDistance > 1e-6 || distance(clampedTo, unit.pos) <= 1e-6,
+    models: resolvedModels
+  };
 }
 
 export function isActionLegal(state: GameState, action: Action): ActionLegalResult {
@@ -214,7 +802,7 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
         return { ok: false, reason: "Destination is outside board bounds." };
       }
       const clampedTo = clampMoveDistance(unit.pos, action.to, pending.maxDistance);
-      const overlapAndGapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, clampedTo, true);
+      const overlapAndGapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, clampedTo, true, true);
       if (!overlapAndGapCheck.ok) {
         return overlapAndGapCheck;
       }
@@ -609,8 +1197,17 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     }
 
     const clampedTo = clampMoveDistance(actor.pos, action.to, MOVE_DISTANCE_CAP_INCHES);
-    const overlapAndGapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, clampedTo, true);
-    if (!overlapAndGapCheck.ok) {
+    const overlapAndGapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, clampedTo, true, true);
+    if (overlapAndGapCheck.ok) {
+      return { ok: true };
+    }
+
+    const resolvedMove = resolveMoveDestination(state, action.unitId, action.to, {
+      maxDistance: MOVE_DISTANCE_CAP_INCHES,
+      enforceEnemyOneInchGap: true,
+      avoidBlockingTerrain: true
+    });
+    if (!resolvedMove.legal) {
       return overlapAndGapCheck;
     }
 
@@ -778,6 +1375,12 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
   const needed = contactDistance(actor, targetGroup);
   if (needed > MAX_CHARGE_DISTANCE_INCHES) {
     return { ok: false, reason: `Target is beyond ${MAX_CHARGE_DISTANCE_INCHES}" charge range.` };
+  }
+  if (!hasAnyChargingModelPathToBaseContact(state, actor, targetGroup)) {
+    return {
+      ok: false,
+      reason: "No charging model can reach base contact without crossing blocking terrain or another unit."
+    };
   }
 
   return { ok: true };

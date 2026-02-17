@@ -27,7 +27,7 @@ Shooting-phase advance flow:
 1. App dispatches `DeclareAdvance { unitId }`.
 2. rules-core rolls deterministic `1d6`, marks unit as advanced/shot, and stores `pendingAdvance`.
 3. App immediately dispatches `ResolveAdvance { unitId, to }` from board click.
-4. rules-core applies the move capped by the rolled distance and emits movement events.
+4. rules-core applies the move capped by the rolled distance and emits movement events (using per-model legal placement; units are not forced to rigid translation when space is constrained).
 
 Shooting weapon mode flow (Tactical Squad):
 1. App dispatches `SetUnitShootingMode { unitId, mode }` from the inventory panel.
@@ -43,10 +43,11 @@ Assault-phase flow:
 5. `EndPhase` can leave assault only once all active-player fights are resolved.
 
 AI turn flow (M6):
-1. App posts `{ state, aiPlayerId }` to a Web Worker.
-2. Worker calls `chooseAiAction(state, aiPlayerId)` from `packages/ai`.
-3. Worker returns one proposed action.
-4. App dispatches that action through `applyAction` just like user input.
+1. App resolves the current AI controller (`player-1` or `player-2`) from battle state and selected game mode (`vs AI` or `AI vs AI`).
+2. App posts `{ state, playerId }` to a Web Worker.
+3. Worker calls `chooseAiAction(state, playerId)` from `packages/ai`.
+4. Worker returns one proposed action.
+5. App dispatches that action through `applyAction` just like user input.
 
 ---
 
