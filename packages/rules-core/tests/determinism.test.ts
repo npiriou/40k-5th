@@ -128,6 +128,18 @@ function setUnitPos(state: ReturnType<typeof createInitialState>, unitId: string
   }));
 }
 
+function removeAllModelsForOwner(state: ReturnType<typeof createInitialState>, ownerId: string): void {
+  for (const unit of Object.values(state.units)) {
+    if (unit.ownerId !== ownerId) {
+      continue;
+    }
+    unit.models = [];
+    unit.modelsRemaining = 0;
+    unit.engagedWith = [];
+    unit.status.locked = false;
+  }
+}
+
 function recenterUnitFromModels(state: ReturnType<typeof createInitialState>, unitId: string): void {
   const unit = state.units[unitId];
   if (!unit || unit.models.length === 0) {
@@ -3907,6 +3919,118 @@ describe("determinism", () => {
     expect(saves?.instantDeathFailed).toBe(0);
     expect(finalState.units["unit-4"]?.modelsRemaining).toBe(1);
     expect(finalState.units["unit-4"]?.models[0]?.woundsRemaining).toBe(2);
+  });
+
+  test("game ends immediately when one side is eliminated", () => {
+    let state = createInitialState(801);
+    const rng = fixedRng([5, 5]);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    const targetTemplate = state.units["unit-3"]?.models[0];
+    removeAllModelsForOwner(state, "player-2");
+
+    const loneTarget = state.units["unit-3"];
+    if (!loneTarget || !targetTemplate) {
+      throw new Error("Expected unit-3 to exist.");
+    }
+    loneTarget.models = [{ ...targetTemplate, woundsRemaining: 1 }];
+    loneTarget.modelsRemaining = 1;
+    loneTarget.pos = { x: 17, y: 12 };
+    state.units["unit-3"] = loneTarget;
+    setUnitPos(state, "unit-6", { x: 12, y: 12 });
+    recenterUnitFromModels(state, "unit-3");
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-6", targetId: "unit-3" }, rng);
+    const { finalState } = resolveShootingWithAllocation(declared.nextState, "unit-6", rng);
+
+    expect(finalState.gameOutcome?.reason).toBe("elimination");
+    expect(finalState.gameOutcome?.winnerPlayerId).toBe("player-1");
+    expect(finalState.gameOutcome?.loserPlayerId).toBe("player-2");
+    expect(finalState.gameOutcome?.modelsRemainingByPlayer["player-2"]).toBe(0);
+
+    const legalAfterEnd = isActionLegal(finalState, { type: "EndPhase" });
+    expect(legalAfterEnd.ok).toBe(false);
+    expect(legalAfterEnd.reason).toBe("Game has ended.");
+
+    const rejected = applyAction(finalState, { type: "EndPhase" }, rng);
+    expect(rejected.events[0]).toMatchObject({
+      type: "ActionRejected",
+      actionType: "EndPhase",
+      reason: "Game has ended."
+    });
+  });
+
+  test("game ends after both players complete six turns and winner is most models alive", () => {
+    const state = createInitialState(802);
+    const rng = createRng(802);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-2";
+    state.completedTurnsByPlayer = {
+      "player-1": 6,
+      "player-2": 5
+    };
+
+    const p1Template = state.units["unit-1"]?.models[0];
+    const p2Template = state.units["unit-4"]?.models[0];
+    removeAllModelsForOwner(state, "player-1");
+    removeAllModelsForOwner(state, "player-2");
+    const p1Unit = state.units["unit-1"];
+    const p2Unit = state.units["unit-4"];
+    if (!p1Unit || !p2Unit || !p1Template || !p2Template) {
+      throw new Error("Expected unit-1 and unit-4 to exist.");
+    }
+    p1Unit.models = [{ ...p1Template }, { ...p1Template, id: `${p1Template.id}-extra`, pos: { x: 7, y: 7 } }];
+    p1Unit.modelsRemaining = 2;
+    p2Unit.models = [{ ...p2Template }];
+    p2Unit.modelsRemaining = 1;
+    recenterUnitFromModels(state, "unit-1");
+    recenterUnitFromModels(state, "unit-4");
+
+    const result = applyAction(state, { type: "EndPhase" }, rng);
+    const ended = result.events.find((event): event is Extract<Event, { type: "GameEnded" }> => event.type === "GameEnded");
+
+    expect(ended?.reason).toBe("turn_limit");
+    expect(ended?.winnerPlayerId).toBe("player-1");
+    expect(ended?.loserPlayerId).toBe("player-2");
+    expect(ended?.completedTurnsByPlayer["player-2"]).toBe(6);
+    expect(result.nextState.gameOutcome?.winnerPlayerId).toBe("player-1");
+    expect(result.events.some((event) => event.type === "PhaseChanged")).toBe(false);
+  });
+
+  test("turn-limit tie results in no winner", () => {
+    const state = createInitialState(803);
+    const rng = createRng(803);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-2";
+    state.completedTurnsByPlayer = {
+      "player-1": 6,
+      "player-2": 5
+    };
+
+    const p1Template = state.units["unit-1"]?.models[0];
+    const p2Template = state.units["unit-4"]?.models[0];
+    removeAllModelsForOwner(state, "player-1");
+    removeAllModelsForOwner(state, "player-2");
+    const p1Unit = state.units["unit-1"];
+    const p2Unit = state.units["unit-4"];
+    if (!p1Unit || !p2Unit || !p1Template || !p2Template) {
+      throw new Error("Expected unit-1 and unit-4 to exist.");
+    }
+    p1Unit.models = [{ ...p1Template }];
+    p1Unit.modelsRemaining = 1;
+    p2Unit.models = [{ ...p2Template }];
+    p2Unit.modelsRemaining = 1;
+    recenterUnitFromModels(state, "unit-1");
+    recenterUnitFromModels(state, "unit-4");
+
+    const result = applyAction(state, { type: "EndPhase" }, rng);
+    const ended = result.events.find((event): event is Extract<Event, { type: "GameEnded" }> => event.type === "GameEnded");
+
+    expect(ended?.reason).toBe("turn_limit");
+    expect(ended?.winnerPlayerId).toBe(null);
+    expect(ended?.loserPlayerId).toBe(null);
+    expect(result.nextState.gameOutcome?.winnerPlayerId).toBe(null);
   });
 
   test("instant death shooting is deterministic for same seed and action sequence", () => {

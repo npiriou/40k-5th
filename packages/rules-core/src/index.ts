@@ -3,6 +3,7 @@ export type {
   ActionLegalResult,
   ActionResult,
   Event,
+  GameOutcome,
   GameState,
   ModelState,
   RulesRng,

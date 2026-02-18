@@ -368,6 +368,11 @@ export function createInitialState(seed: number): GameState {
     pendingMelee: null,
     pendingConsolidation: null,
     pendingWoundAllocation: null,
+    completedTurnsByPlayer: {
+      "player-1": 0,
+      "player-2": 0
+    },
+    gameOutcome: null,
     phaseStartModelsRemaining: {},
     rngState: seed >>> 0
   };

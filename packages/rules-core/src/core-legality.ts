@@ -774,6 +774,10 @@ export function resolveMoveDestination(
 export function isActionLegal(state: GameState, action: Action): ActionLegalResult {
   action = normalizeActionForJoinedIndependentCharacters(state, action);
 
+  if (state.gameOutcome) {
+    return { ok: false, reason: "Game has ended." };
+  }
+
   if (state.pendingWoundAllocation) {
     const pending = state.pendingWoundAllocation;
     if (action.type === "AllocateWound") {
@@ -1439,6 +1443,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
 }
 
 export function enumerateLegalActions(state: GameState): Action[] {
+  if (state.gameOutcome) {
+    return [];
+  }
   const actions: Action[] = [{ type: "EndPhase" }];
   if (state.selectedUnitId !== null) {
     actions.push({ type: "ClearSelection" });

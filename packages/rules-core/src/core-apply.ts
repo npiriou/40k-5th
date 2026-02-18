@@ -1,5 +1,5 @@
 import { distance } from "@aobr/shared";
-import type { Action, ActionResult, Event, GameState, ModelState, RulesRng, UnitState } from "./types";
+import type { Action, ActionResult, Event, GameOutcome, GameState, ModelState, RulesRng, UnitState } from "./types";
 import {
   MODEL_COHERENCY_LINK_INCHES,
   MODEL_BASE_RADIUS_INCHES,
@@ -50,6 +50,7 @@ import { isActionLegal, resolveMoveDestination } from "./core-legality";
 
 const MAX_PILE_IN_DISTANCE_INCHES = 6;
 const MAX_DEFENDER_REACTION_DISTANCE_INCHES = 6;
+const TURN_LIMIT_PER_PLAYER = 6;
 
 function withModelsAndRecenter(unit: UnitState, models: ModelState[]): UnitState {
   if (models.length === 0) {
@@ -2805,6 +2806,119 @@ function runMovementPhaseStart(state: GameState, events: Event[], rng: RulesRng)
   }
 }
 
+function allPlayerIds(state: GameState): string[] {
+  return Array.from(new Set([...Object.keys(state.completedTurnsByPlayer), ...Object.values(state.units).map((unit) => unit.ownerId)])).sort(
+    (a, b) => a.localeCompare(b)
+  );
+}
+
+function modelsRemainingByPlayer(state: GameState): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const playerId of allPlayerIds(state)) {
+    counts[playerId] = 0;
+  }
+  for (const unit of Object.values(state.units)) {
+    counts[unit.ownerId] = (counts[unit.ownerId] ?? 0) + Math.max(0, unit.modelsRemaining);
+  }
+  return counts;
+}
+
+function setGameOutcome(state: GameState, events: Event[], outcome: GameOutcome): void {
+  state.gameOutcome = {
+    reason: outcome.reason,
+    winnerPlayerId: outcome.winnerPlayerId,
+    loserPlayerId: outcome.loserPlayerId,
+    modelsRemainingByPlayer: { ...outcome.modelsRemainingByPlayer },
+    completedTurnsByPlayer: { ...outcome.completedTurnsByPlayer }
+  };
+  events.push({
+    type: "GameEnded",
+    reason: outcome.reason,
+    winnerPlayerId: outcome.winnerPlayerId,
+    loserPlayerId: outcome.loserPlayerId,
+    modelsRemainingByPlayer: { ...outcome.modelsRemainingByPlayer },
+    completedTurnsByPlayer: { ...outcome.completedTurnsByPlayer }
+  });
+}
+
+function evaluateGameOutcome(state: GameState, events: Event[]): boolean {
+  if (state.gameOutcome) {
+    return true;
+  }
+
+  const players = allPlayerIds(state);
+  const completedTurnsByPlayer = Object.fromEntries(
+    players.map((playerId) => [playerId, state.completedTurnsByPlayer[playerId] ?? 0])
+  );
+  state.completedTurnsByPlayer = completedTurnsByPlayer;
+  const modelCounts = modelsRemainingByPlayer(state);
+  const playersWithModels = players.filter((playerId) => (modelCounts[playerId] ?? 0) > 0);
+
+  if (players.length >= 2 && playersWithModels.length <= 1) {
+    const winnerPlayerId = playersWithModels[0] ?? null;
+    const loserPlayerId = players.find((playerId) => playerId !== winnerPlayerId) ?? null;
+    setGameOutcome(state, events, {
+      reason: "elimination",
+      winnerPlayerId,
+      loserPlayerId,
+      modelsRemainingByPlayer: modelCounts,
+      completedTurnsByPlayer
+    });
+    return true;
+  }
+
+  const turnLimitReached = players.length >= 2 && players.every((playerId) => (completedTurnsByPlayer[playerId] ?? 0) >= TURN_LIMIT_PER_PLAYER);
+  if (!turnLimitReached) {
+    return false;
+  }
+
+  let bestPlayerId: string | null = null;
+  let bestCount = Number.NEGATIVE_INFINITY;
+  let tie = false;
+  for (const playerId of players) {
+    const count = modelCounts[playerId] ?? 0;
+    if (count > bestCount) {
+      bestPlayerId = playerId;
+      bestCount = count;
+      tie = false;
+      continue;
+    }
+    if (count === bestCount) {
+      tie = true;
+    }
+  }
+
+  const winnerPlayerId = tie ? null : bestPlayerId;
+  const loserPlayerId = winnerPlayerId ? players.find((playerId) => playerId !== winnerPlayerId) ?? null : null;
+  setGameOutcome(state, events, {
+    reason: "turn_limit",
+    winnerPlayerId,
+    loserPlayerId,
+    modelsRemainingByPlayer: modelCounts,
+    completedTurnsByPlayer
+  });
+  return true;
+}
+
+function completeTurnAndStartNextMovement(state: GameState, events: Event[], rng: RulesRng): boolean {
+  const currentActivePlayerId = state.activePlayerId;
+  state.completedTurnsByPlayer = {
+    ...state.completedTurnsByPlayer,
+    [currentActivePlayerId]: (state.completedTurnsByPlayer[currentActivePlayerId] ?? 0) + 1
+  };
+
+  if (evaluateGameOutcome(state, events)) {
+    return true;
+  }
+
+  runMovementPhaseStart(state, events, rng);
+  state.phaseStartModelsRemaining = Object.fromEntries(
+    Object.entries(state.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+  );
+  normalizeEngagementState(state);
+  return false;
+}
+
 export function applyAction(state: GameState, action: Action, rng: RulesRng): ActionResult {
   action = normalizeActionForJoinedIndependentCharacters(state, action);
   const legal = isActionLegal(state, action);
@@ -2975,11 +3089,10 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         nextState.pendingMelee = null;
         nextState.pendingConsolidation = null;
         nextState.pendingWoundAllocation = null;
-        runMovementPhaseStart(nextState, events, rng);
-        nextState.phaseStartModelsRemaining = Object.fromEntries(
-          Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
-        );
-        normalizeEngagementState(nextState);
+        if (completeTurnAndStartNextMovement(nextState, events, rng)) {
+          nextState.rngState = rng.getState();
+          return { nextState, events };
+        }
         nextState.rngState = rng.getState();
         pushPhaseChanged("assault", "movement");
         return { nextState, events };
@@ -3001,11 +3114,10 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
           nextState.pendingMelee = null;
           nextState.pendingConsolidation = null;
           nextState.pendingWoundAllocation = null;
-          runMovementPhaseStart(nextState, events, rng);
-          nextState.phaseStartModelsRemaining = Object.fromEntries(
-            Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
-          );
-          normalizeEngagementState(nextState);
+          if (completeTurnAndStartNextMovement(nextState, events, rng)) {
+            nextState.rngState = rng.getState();
+            return { nextState, events };
+          }
           nextState.rngState = rng.getState();
           pushPhaseChanged("assault", "movement");
           return { nextState, events };
@@ -3051,23 +3163,28 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         pushPhaseChanged(fromPhase, toPhase);
         nextState.phase = "movement";
         nextState.assaultSubphase = null;
-        runMovementPhaseStart(nextState, events, rng);
-        nextState.phaseStartModelsRemaining = Object.fromEntries(
-          Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
-        );
-        normalizeEngagementState(nextState);
+        if (completeTurnAndStartNextMovement(nextState, events, rng)) {
+          nextState.rngState = rng.getState();
+          return { nextState, events };
+        }
         nextState.rngState = rng.getState();
         pushPhaseChanged("assault", "movement");
         return { nextState, events };
       }
     }
     if (toPhase === "movement") {
-      runMovementPhaseStart(nextState, events, rng);
+      if (completeTurnAndStartNextMovement(nextState, events, rng)) {
+        nextState.rngState = rng.getState();
+        return { nextState, events };
+      }
     }
-    nextState.phaseStartModelsRemaining = Object.fromEntries(
-      Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
-    );
-    normalizeEngagementState(nextState);
+    if (toPhase !== "movement") {
+      nextState.phaseStartModelsRemaining = Object.fromEntries(
+        Object.entries(nextState.units).map(([unitId, unit]) => [unitId, unit.modelsRemaining])
+      );
+      normalizeEngagementState(nextState);
+    }
+    evaluateGameOutcome(nextState, events);
     nextState.rngState = rng.getState();
     pushPhaseChanged(fromPhase, toPhase);
     return { nextState, events };
@@ -3797,6 +3914,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
         method: "nearest_to_source"
       });
       pushCoherencyEvent(events, nextState.units[target.id]);
+      evaluateGameOutcome(nextState, events);
       return { nextState, events };
     }
 
@@ -3957,6 +4075,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
       pushCoherencyEvent(events, nextState.units[target.id]);
     }
 
+    evaluateGameOutcome(nextState, events);
     return { nextState, events };
   }
 
@@ -4026,6 +4145,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     } else {
       resolveCompletedWoundAllocation(nextState, pending, nextAllocatedModelRefs, rng, events);
     }
+    evaluateGameOutcome(nextState, events);
     nextState.rngState = rng.getState();
     return { nextState, events };
   }
@@ -4236,6 +4356,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
 
     continuePendingMelee(nextState, events, rng);
     normalizeEngagementState(nextState);
+    evaluateGameOutcome(nextState, events);
     nextState.rngState = rng.getState();
     return { nextState, events };
   }

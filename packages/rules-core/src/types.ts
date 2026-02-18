@@ -186,6 +186,14 @@ export interface PendingWoundAllocationState {
   }>;
 }
 
+export interface GameOutcome {
+  reason: "elimination" | "turn_limit";
+  winnerPlayerId: string | null;
+  loserPlayerId: string | null;
+  modelsRemainingByPlayer: Record<string, number>;
+  completedTurnsByPlayer: Record<string, number>;
+}
+
 export interface GameState {
   stateVersion: 1;
   seed: number;
@@ -235,6 +243,8 @@ export interface GameState {
       }
     | null;
   pendingWoundAllocation: PendingWoundAllocationState | null;
+  completedTurnsByPlayer: Record<string, number>;
+  gameOutcome: GameOutcome | null;
   phaseStartModelsRemaining: Record<string, number>;
   rngState: number;
 }
@@ -625,6 +635,14 @@ export type Event =
       type: "IndependentCharacterLeft";
       icUnitId: string;
       unitId: string;
+    }
+  | {
+      type: "GameEnded";
+      reason: "elimination" | "turn_limit";
+      winnerPlayerId: string | null;
+      loserPlayerId: string | null;
+      modelsRemainingByPlayer: Record<string, number>;
+      completedTurnsByPlayer: Record<string, number>;
     };
 
 export interface RulesRng {
