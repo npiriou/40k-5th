@@ -6,6 +6,9 @@ const PX_PER_INCH = 20;
 const INITIAL_TABLE_ZOOM = 1.5;
 const MAX_MOVE_PREVIEW_INCHES = 6;
 const MAX_CHARGE_PREVIEW_INCHES = 6;
+const MOVE_PREVIEW_QUANTIZE_PER_INCH = 1;
+const MOVE_PREVIEW_SOLVE_INTERVAL_MS = 90;
+const MOVE_PREVIEW_CACHE_LIMIT = 192;
 const TEMPLATE_ANIM_DURATION_SEC = 0.65;
 const MOVE_FX_DURATION_SEC = 0.3;
 const CHARGE_FX_DURATION_SEC = 0.82;
@@ -191,16 +194,10 @@ export class PixiBoardRenderer {
   private readonly onAnimationStateChange: ((isAnimating: boolean) => void) | undefined;
   private readonly meleeRoundAnimationSuppressedBySteps = new Set<string>();
   private animationBusy = false;
-  private cachedMovementPreview:
-    | {
-        stateRef: GameState;
-        unitId: string;
-        qx: number;
-        qy: number;
-        maxDistance: number;
-        result: ReturnType<typeof resolveMoveDestination>;
-      }
-    | null = null;
+  private movementPreviewCacheStateRef: GameState | null = null;
+  private readonly movementPreviewCache = new Map<string, ReturnType<typeof resolveMoveDestination>>();
+  private movementPreviewLastSolveAtMs = 0;
+  private movementPreviewLastResult: ReturnType<typeof resolveMoveDestination> | null = null;
 
   private isRulerPhase(phase: GameState["phase"]): boolean {
     if (this.presentation.suppressRuler) {
@@ -396,40 +393,78 @@ export class PixiBoardRenderer {
   private resolveMovementPreviewCached(
     unitId: string,
     world: { x: number; y: number },
-    maxDistance: number
+    maxDistance: number,
+    options?: { enforceEnemyOneInchGap?: boolean; avoidBlockingTerrain?: boolean; fastPreview?: boolean }
   ): ReturnType<typeof resolveMoveDestination> {
-    const worldInches = { x: world.x / PX_PER_INCH, y: world.y / PX_PER_INCH };
-    const qx = Math.round(worldInches.x * 5);
-    const qy = Math.round(worldInches.y * 5);
-    const cached = this.cachedMovementPreview;
-    if (
-      cached &&
-      cached.stateRef === this.state &&
-      cached.unitId === unitId &&
-      Math.abs(cached.maxDistance - maxDistance) <= 1e-9 &&
-      cached.qx === qx &&
-      cached.qy === qy
-    ) {
-      return cached.result;
+    if (this.movementPreviewCacheStateRef !== this.state) {
+      this.movementPreviewCacheStateRef = this.state;
+      this.movementPreviewCache.clear();
+      this.movementPreviewLastResult = null;
+      this.movementPreviewLastSolveAtMs = 0;
     }
+
+    const worldInches = { x: world.x / PX_PER_INCH, y: world.y / PX_PER_INCH };
+    const qx = Math.round(worldInches.x * MOVE_PREVIEW_QUANTIZE_PER_INCH);
+    const qy = Math.round(worldInches.y * MOVE_PREVIEW_QUANTIZE_PER_INCH);
+    const enforceEnemyOneInchGap = options?.enforceEnemyOneInchGap ?? true;
+    const avoidBlockingTerrain = options?.avoidBlockingTerrain ?? true;
+    const fastPreview = options?.fastPreview ?? false;
+    const cacheKey = `${unitId}:${maxDistance.toFixed(3)}:${enforceEnemyOneInchGap ? 1 : 0}:${avoidBlockingTerrain ? 1 : 0}:${fastPreview ? 1 : 0}:${qx}:${qy}`;
+    const cached = this.movementPreviewCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const nowMs = performance.now();
+    if (nowMs - this.movementPreviewLastSolveAtMs < MOVE_PREVIEW_SOLVE_INTERVAL_MS) {
+      const unit = this.state.units[unitId];
+      if (!unit) {
+        return { to: { ...worldInches }, adjusted: false, legal: false };
+      }
+      const dx = worldInches.x - unit.pos.x;
+      const dy = worldInches.y - unit.pos.y;
+      const dist = Math.hypot(dx, dy);
+      const factor = dist > maxDistance && dist > 1e-6 ? maxDistance / dist : 1;
+      const to = {
+        x: unit.pos.x + dx * factor,
+        y: unit.pos.y + dy * factor
+      };
+      const translated = {
+        to,
+        adjusted: factor < 1,
+        legal: true,
+        models: unit.models.map((model) => ({
+          ...model,
+          pos: {
+            x: model.pos.x + to.x - unit.pos.x,
+            y: model.pos.y + to.y - unit.pos.y
+          }
+        }))
+      };
+      this.movementPreviewLastResult = translated;
+      return translated;
+    }
+
     const result = resolveMoveDestination(
       this.state,
       unitId,
       worldInches,
       {
-        enforceEnemyOneInchGap: true,
-        avoidBlockingTerrain: true,
+        enforceEnemyOneInchGap,
+        avoidBlockingTerrain,
+        fastPreview,
         maxDistance
       }
     );
-    this.cachedMovementPreview = {
-      stateRef: this.state,
-      unitId,
-      qx,
-      qy,
-      maxDistance,
-      result
-    };
+    this.movementPreviewLastSolveAtMs = nowMs;
+    this.movementPreviewLastResult = result;
+    this.movementPreviewCache.set(cacheKey, result);
+    if (this.movementPreviewCache.size > MOVE_PREVIEW_CACHE_LIMIT) {
+      const firstKey = this.movementPreviewCache.keys().next().value;
+      if (firstKey) {
+        this.movementPreviewCache.delete(firstKey);
+      }
+    }
     return result;
   }
 
@@ -754,8 +789,12 @@ export class PixiBoardRenderer {
       let toX = fromX + rawDx * factor;
       let toY = fromY + rawDy * factor;
       let resolvedMovement: ReturnType<typeof resolveMoveDestination> | null = null;
-      if (this.state.phase === "movement") {
-        resolvedMovement = this.resolveMovementPreviewCached(previewAnchorUnit.id, world, maxPreviewInches);
+      if (this.state.phase === "movement" || isAssaultConsolidation) {
+        resolvedMovement = this.resolveMovementPreviewCached(previewAnchorUnit.id, world, maxPreviewInches, {
+          enforceEnemyOneInchGap: true,
+          avoidBlockingTerrain: true,
+          fastPreview: true
+        });
         toX = resolvedMovement.to.x * PX_PER_INCH;
         toY = resolvedMovement.to.y * PX_PER_INCH;
       }
@@ -777,7 +816,9 @@ export class PixiBoardRenderer {
               continue;
             }
             const previewModels =
-              this.state.phase === "movement" && previewUnit.id === previewAnchorUnit.id ? resolvedMovement?.models : undefined;
+              (this.state.phase === "movement" || isAssaultConsolidation) && previewUnit.id === previewAnchorUnit.id
+                ? resolvedMovement?.models
+                : undefined;
             this.drawUnitGhost(previewUnit, toX - fromX, toY - fromY, previewModels);
           }
         }
@@ -811,7 +852,10 @@ export class PixiBoardRenderer {
   ): void {
     const previousState = this.state;
     this.state = state;
-    this.cachedMovementPreview = null;
+    this.movementPreviewCacheStateRef = this.state;
+    this.movementPreviewCache.clear();
+    this.movementPreviewLastResult = null;
+    this.movementPreviewLastSolveAtMs = 0;
     this.updateBoardCursor(null);
     if (presentation) {
       this.presentation = {

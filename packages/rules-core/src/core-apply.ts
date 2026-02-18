@@ -75,6 +75,41 @@ function withModelsAndRecenter(unit: UnitState, models: ModelState[]): UnitState
   };
 }
 
+function resolveFallbackMove(
+  state: GameState,
+  unit: UnitState,
+  distanceInches: number
+): { moved: UnitState; to: { x: number; y: number }; movedDistance: number } {
+  const requestedTo = fallbackDestination(state, unit, distanceInches);
+  const resolved = resolveMoveDestination(state, unit.id, requestedTo, {
+    maxDistance: Math.max(0, distanceInches),
+    enforceEnemyOneInchGap: true,
+    avoidBlockingTerrain: true
+  });
+
+  if (resolved.legal && resolved.models && resolved.models.length === unit.models.length) {
+    const moved = withModelsAndRecenter(
+      unit,
+      resolved.models.map((model) => ({
+        ...model,
+        pos: { ...model.pos }
+      }))
+    );
+    return {
+      moved,
+      to: { ...moved.pos },
+      movedDistance: distance(unit.pos, moved.pos)
+    };
+  }
+
+  const moved = withUnitPosition(unit, resolved.to);
+  return {
+    moved,
+    to: { ...moved.pos },
+    movedDistance: distance(unit.pos, moved.pos)
+  };
+}
+
 function isInsideBoard(state: GameState, point: { x: number; y: number }): boolean {
   return point.x >= 0 && point.y >= 0 && point.x <= state.board.width && point.y <= state.board.height;
 }
@@ -2014,8 +2049,9 @@ function finalizeSimplifiedMultipleCombat(
       const currentLoser = nextState.units[loser.id];
       if (currentLoser) {
         const fallbackRoll = roll2D6(rng);
-        const fallbackTo = fallbackDestination(nextState, currentLoser, fallbackRoll.total);
-        const movedFallback = withUnitPosition(currentLoser, fallbackTo);
+        const fallbackMove = resolveFallbackMove(nextState, currentLoser, fallbackRoll.total);
+        const fallbackTo = fallbackMove.to;
+        const movedFallback = fallbackMove.moved;
         nextState.units[loser.id] = {
           ...movedFallback,
           status: {
@@ -2035,7 +2071,7 @@ function finalizeSimplifiedMultipleCombat(
           unitId: loser.id,
           from: { ...loser.pos },
           to: fallbackTo,
-          distance: distance(loser.pos, fallbackTo),
+          distance: fallbackMove.movedDistance,
           reason: "failed_morale"
         });
         const fallbackUnit = nextState.units[loser.id];
@@ -2089,8 +2125,9 @@ function finalizeSimplifiedMultipleCombat(
       const currentLoser = nextState.units[loser.id];
       if (currentLoser) {
         const fallbackRoll = roll2D6(rng);
-        const fallbackTo = fallbackDestination(nextState, currentLoser, fallbackRoll.total);
-        const movedFallback = withUnitPosition(currentLoser, fallbackTo);
+        const fallbackMove = resolveFallbackMove(nextState, currentLoser, fallbackRoll.total);
+        const fallbackTo = fallbackMove.to;
+        const movedFallback = fallbackMove.moved;
         nextState.units[loser.id] = {
           ...movedFallback,
           status: {
@@ -2110,7 +2147,7 @@ function finalizeSimplifiedMultipleCombat(
           unitId: loser.id,
           from: { ...loser.pos },
           to: fallbackTo,
-          distance: distance(loser.pos, fallbackTo),
+          distance: fallbackMove.movedDistance,
           reason: "failed_morale"
         });
         const fallbackUnit = nextState.units[loser.id];
@@ -2546,8 +2583,9 @@ function resolveCasualtyMoraleAtEndOfPhase(state: GameState, events: Event[], rn
       continue;
     }
 
-    const fallbackTo = fallbackDestination(state, unit, moraleRoll.total);
-    const movedFallback = withUnitPosition(unit, fallbackTo);
+    const fallbackMove = resolveFallbackMove(state, unit, moraleRoll.total);
+    const fallbackTo = fallbackMove.to;
+    const movedFallback = fallbackMove.moved;
     state.units[unit.id] = {
       ...movedFallback,
       status: {
@@ -2566,7 +2604,7 @@ function resolveCasualtyMoraleAtEndOfPhase(state: GameState, events: Event[], rn
       unitId: unit.id,
       from: { ...unit.pos },
       to: fallbackTo,
-      distance: distance(unit.pos, fallbackTo),
+      distance: fallbackMove.movedDistance,
       reason: "failed_morale"
     });
     const fallbackUnit = state.units[unit.id];
@@ -2745,8 +2783,9 @@ function runMovementPhaseStart(state: GameState, events: Event[], rng: RulesRng)
 
     const fallbackRoll = roll2D6(rng);
     const fallbackDistance = fallbackRoll.total;
-    const to = fallbackDestination(state, unit, fallbackDistance);
-    const movedFallback = withUnitPosition(unit, to);
+    const fallbackMove = resolveFallbackMove(state, unit, fallbackDistance);
+    const to = fallbackMove.to;
+    const movedFallback = fallbackMove.moved;
     state.units[unit.id] = {
       ...movedFallback,
       status: {
@@ -2765,7 +2804,7 @@ function runMovementPhaseStart(state: GameState, events: Event[], rng: RulesRng)
       unitId: unit.id,
       from: { ...unit.pos },
       to,
-      distance: distance(unit.pos, to),
+      distance: fallbackMove.movedDistance,
       reason: "failed_regroup"
     });
     const fallbackUnit = state.units[unit.id];
@@ -4067,34 +4106,32 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     const targetGroup = chargeTargetGroupUnit(nextState, target.id) ?? target;
     const chargerFrom = { ...charger.pos };
     const chargeMove = resolveChargePerModel(nextState, charger, targetGroup, MAX_CHARGE_DISTANCE_INCHES);
-    const movedCharger: UnitState = {
+    const attemptedCharger: UnitState = {
       ...chargeMove.moved,
       status: {
         ...chargeMove.moved.status,
         hasCharged: true
       }
     };
-    const chargerTo = { ...movedCharger.pos };
-    const chargerMovedDistance = distance(chargerFrom, chargerTo);
-
-    const success = minModelEdgeDistance(movedCharger, targetGroup) <= 0.01;
+    const success = minModelEdgeDistance(attemptedCharger, targetGroup) <= 0.01;
 
     nextState.units[charger.id] = success
       ? addEngagement(
           {
-            ...movedCharger,
+            ...attemptedCharger,
             status: {
-              ...movedCharger.status,
+              ...attemptedCharger.status,
               hasFought: false
             }
           },
           target.id
         )
       : {
-          ...movedCharger,
+          ...charger,
           status: {
-            ...movedCharger.status,
-            locked: movedCharger.engagedWith.length > 0
+            ...charger.status,
+            hasCharged: true,
+            locked: charger.engagedWith.length > 0
           }
         };
     nextState.units[target.id] = success
@@ -4109,12 +4146,16 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
           charger.id
         )
       : target;
-    const movedJoinedIcIds = moveJoinedIndependentCharactersWithHost(
-      nextState,
-      charger,
-      nextState.units[charger.id] ?? movedCharger,
-      { hasCharged: true, hasFought: false }
-    );
+    const movedJoinedIcIds = success
+      ? moveJoinedIndependentCharactersWithHost(
+          nextState,
+          charger,
+          nextState.units[charger.id] ?? attemptedCharger,
+          { hasCharged: true, hasFought: false }
+        )
+      : [];
+    const chargerTo = { ...(nextState.units[charger.id]?.pos ?? chargerFrom) };
+    const chargerMovedDistance = distance(chargerFrom, chargerTo);
     nextState.pendingCharge = null;
     nextState.pendingMelee = null;
     normalizeEngagementState(nextState);

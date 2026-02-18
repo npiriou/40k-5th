@@ -233,6 +233,16 @@ function modelEdgeDistanceToUnit(
   return best;
 }
 
+function circleIntersectsRect(
+  center: { x: number; y: number },
+  radius: number,
+  rect: { x: number; y: number; w: number; h: number }
+): boolean {
+  const closestX = Math.max(rect.x, Math.min(center.x, rect.x + rect.w));
+  const closestY = Math.max(rect.y, Math.min(center.y, rect.y + rect.h));
+  return Math.hypot(center.x - closestX, center.y - closestY) < radius - 1e-6;
+}
+
 function expectAngleNear(actual: number | undefined, expected: number, epsilon = 1e-5): void {
   expect(typeof actual).toBe("number");
   if (typeof actual !== "number") {
@@ -1973,6 +1983,39 @@ describe("determinism", () => {
     expect(targetAfter.status.fallingBack).toBe(false);
   });
 
+  test("fallback move still avoids blocking terrain and other units", () => {
+    const rng = fixedRng([5, 5, 5, 5]);
+    const state = createInitialState(32001);
+    state.phase = "shooting";
+    state.activePlayerId = "player-1";
+    if (!state.units["unit-1"] || !state.units["unit-3"]) {
+      throw new Error("Expected unit-1 and unit-3 to exist.");
+    }
+
+    setUnitPos(state, "unit-3", { x: 20, y: 6 });
+    setUnitPos(state, "unit-1", { x: 32, y: 6 });
+    state.units["unit-3"].models = state.units["unit-3"].models.slice(0, 5);
+    state.units["unit-3"].modelsRemaining = 5;
+    state.phaseStartModelsRemaining["unit-3"] = 8;
+    state.board.features = [{ kind: "blocking", rect: { x: 31, y: 4.8, w: 2.4, h: 2.4 } }];
+
+    const endedPhase = applyAction(state, { type: "EndPhase" }, rng);
+    const fallback = endedPhase.events.find(
+      (event): event is Extract<Event, { type: "FallbackMoved" }> => event.type === "FallbackMoved" && event.unitId === "unit-3"
+    );
+    const fleeing = endedPhase.nextState.units["unit-3"];
+    const enemy = endedPhase.nextState.units["unit-1"];
+    if (!fallback || !fleeing || !enemy) {
+      throw new Error("Expected fallback event and units after end phase.");
+    }
+
+    expect(fallback.distance).toBeLessThanOrEqual(12 + 1e-6);
+    for (const model of fleeing.models) {
+      expect(circleIntersectsRect(model.pos, model.baseRadius, state.board.features[0]!.rect)).toBe(false);
+      expect(modelEdgeDistanceToUnit(model, enemy)).toBeGreaterThanOrEqual(1 - 1e-6);
+    }
+  });
+
   test("25% casualty morale is aggregated across the full phase", () => {
     let state = createInitialState(41);
     state = applyAction(state, { type: "EndPhase" }, createRng(41)).nextState;
@@ -2758,6 +2801,50 @@ describe("determinism", () => {
             (other) => other.id !== a.id && Math.hypot(a.pos.x - other.pos.x, a.pos.y - other.pos.y) <= 2.0001
           );
       expect(hasCoherencyLink).toBe(true);
+    }
+  });
+
+  test("failed charge resolution leaves charger in place", () => {
+    const rng = createRng(3401);
+    const state = createInitialState(3401);
+    state.phase = "assault";
+    state.assaultSubphase = "charge";
+    state.activePlayerId = "player-2";
+
+    setUnitPos(state, "unit-7", { x: 6, y: 6 });
+    setUnitPos(state, "unit-2", { x: 30, y: 18 });
+    state.pendingCharge = {
+      chargerId: "unit-7",
+      targetId: "unit-2"
+    };
+
+    const chargerBefore = state.units["unit-7"];
+    if (!chargerBefore) {
+      throw new Error("Expected unit-7 to exist.");
+    }
+    const beforePos = { ...chargerBefore.pos };
+    const beforeModels = new Map(chargerBefore.models.map((model) => [model.id, { ...model.pos }]));
+
+    const resolved = applyAction(state, { type: "ResolveCharge", chargerId: "unit-7" }, rng);
+    const chargerAfter = resolved.nextState.units["unit-7"];
+    if (!chargerAfter) {
+      throw new Error("Expected unit-7 after failed charge resolution.");
+    }
+
+    const chargeResolved = resolved.events.find(
+      (event): event is Extract<Event, { type: "ChargeResolved" }> => event.type === "ChargeResolved"
+    );
+    expect(chargeResolved?.success).toBe(false);
+    expect(chargeResolved?.movedDistance).toBeCloseTo(0, 6);
+    expect(chargerAfter.pos.x).toBeCloseTo(beforePos.x, 6);
+    expect(chargerAfter.pos.y).toBeCloseTo(beforePos.y, 6);
+    for (const model of chargerAfter.models) {
+      const before = beforeModels.get(model.id);
+      if (!before) {
+        continue;
+      }
+      expect(model.pos.x).toBeCloseTo(before.x, 6);
+      expect(model.pos.y).toBeCloseTo(before.y, 6);
     }
   });
 

@@ -22,11 +22,14 @@ const MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS = [0, 15, -15, 30, -30, 45, -45, 60
   (degrees) => (degrees * Math.PI) / 180
 );
 const MOVE_DESTINATION_ANCHOR_OFFSETS_RADIANS = [0, 30, -30, 60, -60, 90, -90, 180].map((degrees) => (degrees * Math.PI) / 180);
+const MOVE_DESTINATION_FAST_ANGLE_OFFSETS_RADIANS = [0, 30, -30, 60, -60, 90, -90, 180].map((degrees) => (degrees * Math.PI) / 180);
+const MOVE_DESTINATION_FAST_ANCHOR_OFFSETS_RADIANS = [0, 60, -60, 120, -120, 180].map((degrees) => (degrees * Math.PI) / 180);
 
 export interface ResolveMoveDestinationOptions {
   maxDistance?: number;
   enforceEnemyOneInchGap?: boolean;
   avoidBlockingTerrain?: boolean;
+  fastPreview?: boolean;
 }
 
 export interface ResolvedMoveDestination {
@@ -349,7 +352,22 @@ function averagePoint(points: Array<{ x: number; y: number }>): { x: number; y: 
   };
 }
 
-function collectModelMoveCandidates(model: MoveLayoutModel, placed: PlacedMoveModel[], maxDistance: number): Array<{ x: number; y: number }> {
+interface MoveLayoutCandidateConfig {
+  angleOffsets: readonly number[];
+  anchorAngleOffsets: readonly number[];
+  interpolationStep: number;
+  localSearchRadius: number;
+  localRingStep: number;
+  radialRingStep: number;
+  maxAnchorSources: number;
+}
+
+function collectModelMoveCandidates(
+  model: MoveLayoutModel,
+  placed: PlacedMoveModel[],
+  maxDistance: number,
+  config: MoveLayoutCandidateConfig
+): Array<{ x: number; y: number }> {
   const candidates: Array<{ x: number; y: number }> = [];
   const seen = new Set<string>();
   const push = (point: { x: number; y: number }): void => {
@@ -363,15 +381,15 @@ function collectModelMoveCandidates(model: MoveLayoutModel, placed: PlacedMoveMo
 
   const baseAngle = Math.atan2(model.desiredPos.y - model.startPos.y, model.desiredPos.x - model.startPos.x);
   push({ ...model.desiredPos });
-  for (let factor = 1; factor >= 0; factor -= 0.2) {
+  for (let factor = 1; factor >= 0; factor -= config.interpolationStep) {
     push({
       x: model.startPos.x + (model.desiredPos.x - model.startPos.x) * factor,
       y: model.startPos.y + (model.desiredPos.y - model.startPos.y) * factor
     });
   }
-  const localSearchRadius = Math.min(maxDistance, 1.5);
-  for (let ring = 0.5; ring <= localSearchRadius + 1e-6; ring += 0.5) {
-    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+  const localSearchRadius = Math.min(maxDistance, config.localSearchRadius);
+  for (let ring = config.localRingStep; ring <= localSearchRadius + 1e-6; ring += config.localRingStep) {
+    for (const offset of config.angleOffsets) {
       const angle = baseAngle + offset;
       push({
         x: model.desiredPos.x + Math.cos(angle) * ring,
@@ -379,8 +397,8 @@ function collectModelMoveCandidates(model: MoveLayoutModel, placed: PlacedMoveMo
       });
     }
   }
-  for (let ring = maxDistance; ring >= 0; ring -= 1) {
-    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+  for (let ring = maxDistance; ring >= 0; ring -= config.radialRingStep) {
+    for (const offset of config.angleOffsets) {
       const angle = baseAngle + offset;
       push({
         x: model.startPos.x + Math.cos(angle) * ring,
@@ -390,7 +408,7 @@ function collectModelMoveCandidates(model: MoveLayoutModel, placed: PlacedMoveMo
   }
 
   const anchorSources =
-    placed.length <= 4
+    placed.length <= config.maxAnchorSources
       ? placed
       : placed
           .slice()
@@ -399,11 +417,11 @@ function collectModelMoveCandidates(model: MoveLayoutModel, placed: PlacedMoveMo
               distance(a.pos, model.desiredPos) - distance(b.pos, model.desiredPos) ||
               a.id.localeCompare(b.id)
           )
-          .slice(0, 4);
+          .slice(0, config.maxAnchorSources);
   for (const anchor of anchorSources) {
     const anchorRing = anchor.baseRadius + model.baseRadius + 0.02;
     const anchorAngle = Math.atan2(model.desiredPos.y - anchor.pos.y, model.desiredPos.x - anchor.pos.x);
-    for (const offset of MOVE_DESTINATION_ANCHOR_OFFSETS_RADIANS) {
+    for (const offset of config.anchorAngleOffsets) {
       const angle = anchorAngle + offset;
       push({
         x: anchor.pos.x + Math.cos(angle) * anchorRing,
@@ -428,9 +446,30 @@ function resolveMoveLayoutForCenter(
     return null;
   }
   const maxDistance = options.maxDistance;
+  const candidateConfig: MoveLayoutCandidateConfig = options.fastPreview
+    ? {
+        angleOffsets: MOVE_DESTINATION_FAST_ANGLE_OFFSETS_RADIANS,
+        anchorAngleOffsets: MOVE_DESTINATION_FAST_ANCHOR_OFFSETS_RADIANS,
+        interpolationStep: 0.34,
+        localSearchRadius: 1,
+        localRingStep: 1,
+        radialRingStep: 2,
+        maxAnchorSources: 2
+      }
+    : {
+        angleOffsets: MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS,
+        anchorAngleOffsets: MOVE_DESTINATION_ANCHOR_OFFSETS_RADIANS,
+        interpolationStep: 0.2,
+        localSearchRadius: 1.5,
+        localRingStep: 0.5,
+        radialRingStep: 1,
+        maxAnchorSources: 4
+      };
   const blockingRects = options.avoidBlockingTerrain
     ? state.board.features.filter((feature) => feature.kind === "blocking").map((feature) => feature.rect)
     : [];
+  const maxUnitBaseRadius = unit.models.reduce((best, model) => Math.max(best, model.baseRadius), 0);
+  const obstacleCullRadius = distance(unit.pos, center) + maxDistance + maxUnitBaseRadius + 2;
   const staticObstacles: StaticObstacleModel[] = [];
   for (const otherUnit of Object.values(state.units)) {
     if (ignoredUnitIds.has(otherUnit.id) || otherUnit.modelsRemaining <= 0) {
@@ -438,6 +477,11 @@ function resolveMoveLayoutForCenter(
     }
     const enemy = otherUnit.ownerId !== unit.ownerId;
     for (const otherModel of activeModels(otherUnit)) {
+      const dStart = distance(otherModel.pos, unit.pos);
+      const dCenter = distance(otherModel.pos, center);
+      if (Math.min(dStart, dCenter) > obstacleCullRadius + otherModel.baseRadius) {
+        continue;
+      }
       staticObstacles.push({
         pos: otherModel.pos,
         baseRadius: otherModel.baseRadius,
@@ -506,7 +550,7 @@ function resolveMoveLayoutForCenter(
   const placeWithOrder = (order: MoveLayoutModel[]): PlacedMoveModel[] | null => {
     const placed: PlacedMoveModel[] = [];
     for (const model of order) {
-      const candidates = collectModelMoveCandidates(model, placed, maxDistance);
+      const candidates = collectModelMoveCandidates(model, placed, maxDistance, candidateConfig);
       let best: { x: number; y: number } | null = null;
       let bestDesiredGap = Number.POSITIVE_INFINITY;
       for (const candidate of candidates) {
@@ -579,7 +623,8 @@ export function resolveMoveDestination(
   const resolvedOptions: Required<ResolveMoveDestinationOptions> = {
     maxDistance: options.maxDistance ?? MOVE_DISTANCE_CAP_INCHES,
     enforceEnemyOneInchGap: options.enforceEnemyOneInchGap ?? true,
-    avoidBlockingTerrain: options.avoidBlockingTerrain ?? true
+    avoidBlockingTerrain: options.avoidBlockingTerrain ?? true,
+    fastPreview: options.fastPreview ?? false
   };
   const clampedTo = clampMoveDistance(unit.pos, requestedTo, resolvedOptions.maxDistance);
   const directPlacementCheck = validateNoOverlapAndEnemyGap(
@@ -630,15 +675,21 @@ export function resolveMoveDestination(
     y: Math.max(0, Math.min(state.board.height, clampedTo.y))
   });
   const baseAngle = Math.atan2(clampedTo.y - unit.pos.y, clampedTo.x - unit.pos.x);
-  for (let factor = 0.95; factor >= 0; factor -= 0.05) {
+  const centerInterpolationStep = resolvedOptions.fastPreview ? 0.2 : 0.05;
+  for (let factor = 0.95; factor >= 0; factor -= centerInterpolationStep) {
     pushCenterCandidate({
       x: unit.pos.x + (clampedTo.x - unit.pos.x) * factor,
       y: unit.pos.y + (clampedTo.y - unit.pos.y) * factor
     });
   }
-  const localSearchRadius = Math.min(resolvedOptions.maxDistance, 1.5);
-  for (let ring = 0.5; ring <= localSearchRadius + 1e-6; ring += 0.5) {
-    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+  const localSearchRadius = Math.min(resolvedOptions.maxDistance, resolvedOptions.fastPreview ? 1 : 1.5);
+  const localRingStep = resolvedOptions.fastPreview ? 1 : 0.5;
+  const radialRingStep = resolvedOptions.fastPreview ? 2 : 1;
+  const centerAngles = resolvedOptions.fastPreview
+    ? MOVE_DESTINATION_FAST_ANGLE_OFFSETS_RADIANS
+    : MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS;
+  for (let ring = localRingStep; ring <= localSearchRadius + 1e-6; ring += localRingStep) {
+    for (const offset of centerAngles) {
       const angle = baseAngle + offset;
       pushCenterCandidate({
         x: clampedTo.x + Math.cos(angle) * ring,
@@ -646,8 +697,8 @@ export function resolveMoveDestination(
       });
     }
   }
-  for (let ring = resolvedOptions.maxDistance; ring >= 0; ring -= 1) {
-    for (const offset of MOVE_DESTINATION_ANGLE_OFFSETS_RADIANS) {
+  for (let ring = resolvedOptions.maxDistance; ring >= 0; ring -= radialRingStep) {
+    for (const offset of centerAngles) {
       const angle = baseAngle + offset;
       pushCenterCandidate({
         x: unit.pos.x + Math.cos(angle) * ring,

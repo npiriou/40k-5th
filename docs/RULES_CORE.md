@@ -87,6 +87,7 @@ Assault phase machine:
 - During per-model assault movement resolution, collision checks ignore same-unit models that are still pending later movement in the same ordered sequence.
 - For automated `defender_reaction` and pile-in, models already in base contact with any engaged enemy stay put; every other model attempts to move up to 6" into base contact, otherwise as close as possible while legal.
 - If an Independent Character is joined to a host unit, it translates with the host during assault-phase movement (`ResolveCharge`, automated `defender_reaction`, pile-in, consolidation, and fallback/flee movement).
+- Fallback/flee moves reuse movement legality resolution (`resolveMoveDestination`), so fleeing units still avoid blocking terrain, model overlap, and the non-assault enemy 1" gap.
 - Joined Independent Characters are normalized to their host for action execution (movement, advance, shooting, charge, melee, and related resolve actions), so selecting the joined IC behaves the same as selecting the host while still allowing explicit `LeaveIndependentCharacter` in movement.
 - `DeclareCharge` normalizes a joined Independent Character target to its host unit, so selecting the joined IC charges the full joined group.
 - Charge distance checks and charge declaration measurement use the nearest model in the target joined group (host + joined ICs).
