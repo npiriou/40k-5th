@@ -1414,13 +1414,11 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
   }
 
   const targetGroup = chargeTargetGroupUnit(state, target.id) ?? target;
-  if (actor.vehicleState?.isWalker && actor.status.hasShot) {
-    const shotTargetId = actor.status.shotTargetUnitId;
-    if (shotTargetId) {
-      const normalizedShotTargetId = resolveChargeTargetUnitId(state, shotTargetId);
-      if (normalizedShotTargetId !== targetGroup.id) {
-        return { ok: false, reason: "Walkers may only assault the unit they shot this turn." };
-      }
+  const shotTargetId = actor.status.shotTargetUnitId;
+  if (shotTargetId) {
+    const normalizedShotTargetId = resolveChargeTargetUnitId(state, shotTargetId);
+    if (normalizedShotTargetId !== targetGroup.id) {
+      return { ok: false, reason: "Units that fired may only assault the unit they shot this turn." };
     }
   }
   const needed = contactDistance(actor, targetGroup);

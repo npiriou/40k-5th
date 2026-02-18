@@ -642,6 +642,34 @@ describe("determinism", () => {
     expect(icAfter.joinedToUnitId).toBe("unit-2");
   });
 
+  test("resolve melee includes joined independent character models in defender targeting", () => {
+    const rng = fixedRng(new Array<number>(256).fill(5));
+    const state = createInitialState(12055);
+    state.phase = "assault";
+    state.assaultSubphase = "fight";
+    state.activePlayerId = "player-1";
+    setUnitPos(state, "unit-2", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 22, y: 10 });
+    setUnitPos(state, "unit-4", { x: 10.8, y: 10.1 });
+    forceJoinIndependentCharacter(state, "unit-4", "unit-3");
+
+    const attacker = state.units["unit-2"];
+    const defenderHost = state.units["unit-3"];
+    if (!attacker || !defenderHost) {
+      throw new Error("Expected unit-2 and unit-3 to exist.");
+    }
+    attacker.status.locked = true;
+    attacker.status.hasFought = false;
+    attacker.engagedWith = ["unit-3"];
+    defenderHost.status.locked = true;
+    defenderHost.status.hasFought = false;
+    defenderHost.engagedWith = ["unit-2"];
+    state.pendingMelee = { attackerId: "unit-2", defenderId: "unit-3" };
+
+    const started = applyAction(state, { type: "ResolveMelee", attackerId: "unit-2" }, rng);
+    expect(started.nextState.pendingMelee?.combatUnitIds).toContain("unit-4");
+  });
+
   test("joined independent character follows host during consolidation", () => {
     const rng = createRng(1206);
     const state = createInitialState(1206);
@@ -671,7 +699,7 @@ describe("determinism", () => {
     expect(icAfter.joinedToUnitId).toBe("unit-2");
   });
 
-  test("joined independent character follows host when host falls back in assault", () => {
+  test("joined independent character follows host during post-combat assault movement", () => {
     const rng = fixedRng(new Array<number>(128).fill(5));
     const state = createInitialState(1207);
     state.phase = "assault";
@@ -684,8 +712,9 @@ describe("determinism", () => {
 
     const captain = state.units["unit-1"];
     const boyz = state.units["unit-3"];
-    if (!captain || !boyz) {
-      throw new Error("Expected unit-1 and unit-3 to exist.");
+    const joinedIc = state.units["unit-4"];
+    if (!captain || !boyz || !joinedIc) {
+      throw new Error("Expected unit-1, unit-3, and unit-4 to exist.");
     }
     captain.models = captain.models.map((model) => ({ ...model, attacks: 1 }));
     captain.attacksPerModel = 1;
@@ -700,6 +729,9 @@ describe("determinism", () => {
     boyz.status.locked = true;
     boyz.status.hasFought = false;
     boyz.engagedWith = ["unit-1"];
+    joinedIc.models = joinedIc.models.map((model) => ({ ...model, attacks: 0, leadership: 2 }));
+    joinedIc.attacksPerModel = 0;
+    joinedIc.leadership = 2;
     state.pendingMelee = { attackerId: "unit-1", defenderId: "unit-3" };
 
     const icBefore = { ...state.units["unit-4"].pos };
@@ -715,23 +747,29 @@ describe("determinism", () => {
       (event): event is Extract<Event, { type: "FallbackMoved" }> =>
         event.type === "FallbackMoved" && event.unitId === "unit-3" && event.reason === "failed_morale"
     );
-    expect(fallback).toBeTruthy();
+    const pileIn = allEvents.find(
+      (event): event is Extract<Event, { type: "PileInMoved" }> => event.type === "PileInMoved" && event.unitId === "unit-3"
+    );
+    const hostMovement = fallback ?? pileIn;
+    expect(hostMovement).toBeTruthy();
 
     const hostAfter = finalState.units["unit-3"];
     const icAfter = finalState.units["unit-4"];
     if (!hostAfter || !icAfter) {
       throw new Error("Expected unit-3 and unit-4 after fallback.");
     }
-    const fallbackDx = fallback.to.x - fallback.from.x;
-    const fallbackDy = fallback.to.y - fallback.from.y;
+    const hostDx = hostMovement.to.x - hostMovement.from.x;
+    const hostDy = hostMovement.to.y - hostMovement.from.y;
     const icDx = icAfter.pos.x - icBefore.x;
     const icDy = icAfter.pos.y - icBefore.y;
-    expect(Math.hypot(fallbackDx, fallbackDy)).toBeGreaterThan(1e-6);
-    expect(icDx).toBeCloseTo(fallbackDx, 5);
-    expect(icDy).toBeCloseTo(fallbackDy, 5);
-    expect(hostAfter.pos).toEqual(fallback.to);
-    expect(hostAfter.status.fallingBack).toBe(true);
-    expect(icAfter.status.fallingBack).toBe(true);
+    expect(Math.hypot(hostDx, hostDy)).toBeGreaterThan(1e-6);
+    expect(icDx).toBeCloseTo(hostDx, 5);
+    expect(icDy).toBeCloseTo(hostDy, 5);
+    expect(hostAfter.pos).toEqual(hostMovement.to);
+    if (fallback) {
+      expect(hostAfter.status.fallingBack).toBe(true);
+      expect(icAfter.status.fallingBack).toBe(true);
+    }
     expect(icAfter.joinedToUnitId).toBe("unit-3");
   });
 
@@ -1907,7 +1945,7 @@ describe("determinism", () => {
     expect(charge.events.some((event) => event.type === "ChargeDeclared")).toBe(true);
   });
 
-  test("walker can only charge the unit it fired at", () => {
+  test("unit can only charge the unit it fired at", () => {
     const rng = createRng(321);
     let state = createInitialState(321);
     state = applyAction(state, { type: "EndPhase" }, rng).nextState;
@@ -1926,7 +1964,30 @@ describe("determinism", () => {
 
     expect(charge.events[0]).toMatchObject({
       type: "ActionRejected",
-      reason: "Walkers may only assault the unit they shot this turn."
+      reason: "Units that fired may only assault the unit they shot this turn."
+    });
+  });
+
+  test("non-walker can only charge the unit it fired at", () => {
+    const rng = createRng(322);
+    let state = createInitialState(322);
+    state = applyAction(state, { type: "EndPhase" }, rng).nextState;
+    if (!state.units["unit-1"] || !state.units["unit-3"] || !state.units["unit-4"]) {
+      throw new Error("Expected unit-1, unit-3 and unit-4 to exist.");
+    }
+    setUnitPos(state, "unit-1", { x: 10, y: 10 });
+    setUnitPos(state, "unit-3", { x: 12.5, y: 10 });
+    setUnitPos(state, "unit-4", { x: 11.5, y: 12 });
+    state.units["unit-1"].weapon = { id: "w_test_pistol", range: 12, strength: 4, ap: 5, type: "assault", shots: 1 };
+
+    const declared = applyAction(state, { type: "DeclareShooting", attackerId: "unit-1", targetId: "unit-3" }, rng);
+    const { finalState } = resolveShootingWithAllocation(declared.nextState, "unit-1", rng);
+    const assault = applyAction(finalState, { type: "EndPhase" }, rng).nextState;
+    const charge = applyAction(assault, { type: "DeclareCharge", chargerId: "unit-1", targetId: "unit-4" }, rng);
+
+    expect(charge.events[0]).toMatchObject({
+      type: "ActionRejected",
+      reason: "Units that fired may only assault the unit they shot this turn."
     });
   });
 

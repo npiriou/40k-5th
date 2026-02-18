@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { PixiBoardRenderer } from "@aobr/renderer-pixi";
 import {
   applyAction,
+  assaultCombatUnitIds,
   createInitialState,
   createRng,
   isActionLegal,
@@ -237,6 +238,29 @@ export function App() {
     }
     scheduleTimelineSteps(steps);
     return steps[steps.length - 1]?.delayMs ?? 0;
+  };
+
+  const eventWithUnitNames = (value: unknown, localState: GameState): unknown => {
+    if (Array.isArray(value)) {
+      return value.map((entry) => eventWithUnitNames(entry, localState));
+    }
+    if (!value || typeof value !== "object") {
+      return value;
+    }
+
+    const record = value as Record<string, unknown>;
+    const output: Record<string, unknown> = {};
+    for (const [key, entryValue] of Object.entries(record)) {
+      if (typeof entryValue === "string" && key.endsWith("Id")) {
+        const resolvedUnit = localState.units[entryValue];
+        if (resolvedUnit) {
+          output[key] = resolvedUnit.name;
+          continue;
+        }
+      }
+      output[key] = eventWithUnitNames(entryValue, localState);
+    }
+    return output;
   };
 
   const armAiCooldownWake = (): void => {
@@ -918,8 +942,9 @@ export function App() {
   ]);
 
   useEffect(() => {
+    const currentState = stateRef.current;
     for (const event of lastEvents) {
-      console.log(event);
+      console.log(eventWithUnitNames(event, currentState));
     }
   }, [lastEvents]);
 
@@ -945,33 +970,6 @@ export function App() {
         return requestedUnitId;
       }
       return host.id;
-    };
-    const assaultCombatUnitIds = (localState: GameState, startUnitId: string): string[] => {
-      const start = localState.units[startUnitId];
-      if (!start || start.modelsRemaining <= 0) {
-        return [];
-      }
-      const queue = [start.id];
-      const seen = new Set<string>();
-      while (queue.length > 0) {
-        const currentId = queue.shift();
-        if (!currentId || seen.has(currentId)) {
-          continue;
-        }
-        const currentUnit = localState.units[currentId];
-        if (!currentUnit || currentUnit.modelsRemaining <= 0) {
-          continue;
-        }
-        seen.add(currentId);
-        for (const engagedId of currentUnit.engagedWith) {
-          const engaged = localState.units[engagedId];
-          if (!engaged || engaged.modelsRemaining <= 0 || seen.has(engaged.id)) {
-            continue;
-          }
-          queue.push(engaged.id);
-        }
-      }
-      return Array.from(seen).sort((a, b) => a.localeCompare(b));
     };
     const unresolvedCombatResolverForClickedUnit = (localState: GameState, clickedUnitId: string): string | null => {
       const clicked = localState.units[clickedUnitId];
@@ -1038,7 +1036,11 @@ export function App() {
         }
         const pendingConsolidation = currentState.pendingConsolidation;
         if (pendingConsolidation) {
-          selectClickedUnit();
+          if (unitId === pendingConsolidation.unitId) {
+            selectClickedUnit();
+          } else {
+            dispatch({ type: "SelectUnit", unitId: pendingConsolidation.unitId });
+          }
           return;
         }
         if (assaultSubphase(currentState) === "fight") {
@@ -1232,15 +1234,19 @@ export function App() {
 
           if (phaseRef.current === "assault") {
             const pendingConsolidation = stateRef.current.pendingConsolidation;
-            if (!pendingConsolidation || pendingConsolidation.unitId !== selected) {
+            if (!pendingConsolidation) {
               return;
             }
-            const unit = stateRef.current.units[selected];
+            const consolidationUnitId = pendingConsolidation.unitId;
+            if (selected !== consolidationUnitId) {
+              dispatch({ type: "SelectUnit", unitId: consolidationUnitId });
+            }
+            const unit = stateRef.current.units[consolidationUnitId];
             if (!unit) {
               return;
             }
             const clamped = clampDestination(unit.pos, point, pendingConsolidation.maxDistance);
-            dispatch({ type: "ConsolidateUnit", unitId: selected, to: clamped });
+            dispatch({ type: "ConsolidateUnit", unitId: consolidationUnitId, to: clamped });
           }
         },
         onRightClick: () => {

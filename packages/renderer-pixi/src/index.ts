@@ -1,6 +1,14 @@
 import { Application, Container, Graphics, Sprite, Text, type FederatedPointerEvent } from "pixi.js";
 import { Viewport } from "pixi-viewport";
-import { isActionLegal, resolveMoveDestination, type Event, type GameState, type ModelState, type UnitState } from "@aobr/rules-core";
+import {
+  assaultCombatUnitIds,
+  isActionLegal,
+  resolveMoveDestination,
+  type Event,
+  type GameState,
+  type ModelState,
+  type UnitState
+} from "@aobr/rules-core";
 
 const PX_PER_INCH = 20;
 const INITIAL_TABLE_ZOOM = 1.5;
@@ -468,6 +476,10 @@ export class PixiBoardRenderer {
     return result;
   }
 
+  private hasBlockingTerrain(): boolean {
+    return this.state.board.features.some((feature) => feature.kind === "blocking");
+  }
+
   private unitFacingRadians(unit: UnitState): number {
     if (Number.isFinite(unit.facingRadians)) {
       return unit.facingRadians as number;
@@ -789,7 +801,8 @@ export class PixiBoardRenderer {
       let toX = fromX + rawDx * factor;
       let toY = fromY + rawDy * factor;
       let resolvedMovement: ReturnType<typeof resolveMoveDestination> | null = null;
-      if (this.state.phase === "movement" || isAssaultConsolidation) {
+      const useSmartMovementPreview = (this.state.phase === "movement" || isAssaultConsolidation) && this.hasBlockingTerrain();
+      if (useSmartMovementPreview) {
         resolvedMovement = this.resolveMovementPreviewCached(previewAnchorUnit.id, world, maxPreviewInches, {
           enforceEnemyOneInchGap: true,
           avoidBlockingTerrain: true,
@@ -1971,34 +1984,6 @@ export class PixiBoardRenderer {
     return bestHit;
   }
 
-  private assaultCombatUnitIds(startUnitId: string): string[] {
-    const start = this.state.units[startUnitId];
-    if (!start || start.modelsRemaining <= 0) {
-      return [];
-    }
-    const queue = [start.id];
-    const seen = new Set<string>();
-    while (queue.length > 0) {
-      const currentId = queue.shift();
-      if (!currentId || seen.has(currentId)) {
-        continue;
-      }
-      const current = this.state.units[currentId];
-      if (!current || current.modelsRemaining <= 0) {
-        continue;
-      }
-      seen.add(current.id);
-      for (const engagedId of current.engagedWith) {
-        const engaged = this.state.units[engagedId];
-        if (!engaged || engaged.modelsRemaining <= 0 || seen.has(engaged.id)) {
-          continue;
-        }
-        queue.push(engaged.id);
-      }
-    }
-    return Array.from(seen).sort((a, b) => a.localeCompare(b));
-  }
-
   private drawAssaultCombatHoverHighlight(hoveredUnitId: string | null): void {
     if (this.state.phase !== "assault" || this.assaultSubphase() !== "fight") {
       return;
@@ -2022,7 +2007,7 @@ export class PixiBoardRenderer {
     if (!hoverCombatStartUnitId) {
       return;
     }
-    const combatUnitIds = this.assaultCombatUnitIds(hoverCombatStartUnitId);
+    const combatUnitIds = assaultCombatUnitIds(this.state, hoverCombatStartUnitId);
     if (combatUnitIds.length === 0) {
       return;
     }

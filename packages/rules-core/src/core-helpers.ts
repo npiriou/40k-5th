@@ -25,6 +25,39 @@ export function resolveJoinedHostUnitId(state: GameState, requestedUnitId: strin
 }
 
 /**
+ * Returns all living unit ids in the joined group for a unit (host + joined ICs).
+ */
+export function joinedGroupUnitIds(state: GameState, requestedUnitId: string): string[] {
+  const rootId = resolveJoinedHostUnitId(state, requestedUnitId);
+  const root = state.units[rootId];
+  if (!root || root.modelsRemaining <= 0) {
+    return [];
+  }
+  const ids = [root.id];
+  for (const joinedIcId of root.joinedIndependentCharacterIds ?? []) {
+    const joinedIc = state.units[joinedIcId];
+    if (!joinedIc || joinedIc.modelsRemaining <= 0) {
+      continue;
+    }
+    ids.push(joinedIc.id);
+  }
+  return Array.from(new Set(ids)).sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Expands a unit-id list so each id includes all living members of its joined group.
+ */
+export function expandUnitIdsWithJoinedGroupMembers(state: GameState, unitIds: string[]): string[] {
+  const expanded = new Set<string>();
+  for (const unitId of unitIds) {
+    for (const groupUnitId of joinedGroupUnitIds(state, unitId)) {
+      expanded.add(groupUnitId);
+    }
+  }
+  return Array.from(expanded).sort((a, b) => a.localeCompare(b));
+}
+
+/**
  * Builds a transient charge-target group unit containing the host and all living joined IC models.
  * The returned unit is read-only helper data used for distance/nearest-model calculations.
  */
@@ -70,6 +103,51 @@ export function chargeTargetGroupUnit(state: GameState, requestedUnitId: string)
     models,
     modelsRemaining: models.length
   };
+}
+
+/**
+ * Returns all living units in the connected assault combat containing the start unit.
+ * Joined ICs are included even when only their host has explicit engagement links.
+ */
+export function assaultCombatUnitIds(state: GameState, startUnitId: string): string[] {
+  const startGroupIds = joinedGroupUnitIds(state, startUnitId);
+  if (startGroupIds.length === 0) {
+    return [];
+  }
+
+  const queue = [...startGroupIds];
+  const seen = new Set<string>();
+  while (queue.length > 0) {
+    const unitId = queue.shift();
+    if (!unitId || seen.has(unitId)) {
+      continue;
+    }
+    const unit = state.units[unitId];
+    if (!unit || unit.modelsRemaining <= 0) {
+      continue;
+    }
+
+    seen.add(unit.id);
+    for (const groupMemberId of joinedGroupUnitIds(state, unit.id)) {
+      if (!seen.has(groupMemberId)) {
+        queue.push(groupMemberId);
+      }
+    }
+
+    for (const engagedId of unit.engagedWith) {
+      const engaged = state.units[engagedId];
+      if (!engaged || engaged.modelsRemaining <= 0 || engaged.ownerId === unit.ownerId) {
+        continue;
+      }
+      for (const enemyGroupMemberId of joinedGroupUnitIds(state, engaged.id)) {
+        if (!seen.has(enemyGroupMemberId)) {
+          queue.push(enemyGroupMemberId);
+        }
+      }
+    }
+  }
+
+  return Array.from(seen).sort((a, b) => a.localeCompare(b));
 }
 
 /**

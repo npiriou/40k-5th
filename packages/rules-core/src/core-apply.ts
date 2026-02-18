@@ -7,6 +7,7 @@ import {
   MAX_CHARGE_DISTANCE_INCHES,
   PHASE_ORDER,
   activeModels,
+  assaultCombatUnitIds,
   chargeTargetGroupUnit,
   allocateModelCasualties,
   blastScatterCenter,
@@ -40,6 +41,7 @@ import {
   targetCoverSave,
   toHitThreshold,
   unitLeadershipValue,
+  expandUnitIdsWithJoinedGroupMembers,
   resolveJoinedHostUnitId,
   withUnitPosition,
   woundThreshold
@@ -224,9 +226,11 @@ function applyPileInTowardUnit(state: GameState, events: Event[], unitId: string
   }
 
   const beforeById = new Map<string, { x: number; y: number }>(unit.models.map((model) => [model.id, { ...model.pos }]));
-  const pileIn = resolveChargePerModel(state, unit, enemy, MAX_PILE_IN_DISTANCE_INCHES, {
+  const targetGroup = chargeTargetGroupUnit(state, enemy.id) ?? enemy;
+  const lockTargetUnitIds = expandUnitIdsWithJoinedGroupMembers(state, unit.engagedWith);
+  const pileIn = resolveChargePerModel(state, unit, targetGroup, MAX_PILE_IN_DISTANCE_INCHES, {
     moveOnlyModelsNotInBaseContact: true,
-    baseContactLockTargetUnitIds: unit.engagedWith
+    baseContactLockTargetUnitIds: lockTargetUnitIds
   });
   const movedUnit = pileIn.moved;
   const changed = movedUnit.models.some((model) => {
@@ -1686,44 +1690,17 @@ function firstEngagedEnemy(state: GameState, unit: UnitState): UnitState | null 
     .map((id) => state.units[id])
     .filter((other): other is UnitState => Boolean(other && other.modelsRemaining > 0 && other.ownerId !== unit.ownerId))
     .sort((a, b) => {
-      const da = minModelEdgeDistance(unit, a);
-      const db = minModelEdgeDistance(unit, b);
+      const unitGroup = chargeTargetGroupUnit(state, unit.id) ?? unit;
+      const aGroup = chargeTargetGroupUnit(state, a.id) ?? a;
+      const bGroup = chargeTargetGroupUnit(state, b.id) ?? b;
+      const da = minModelEdgeDistance(unitGroup, aGroup);
+      const db = minModelEdgeDistance(unitGroup, bGroup);
       if (Math.abs(da - db) > 1e-6) {
         return da - db;
       }
       return a.id.localeCompare(b.id);
     });
   return candidates[0] ?? null;
-}
-
-function combatComponentUnitIds(state: GameState, startUnitId: string): string[] {
-  const start = state.units[startUnitId];
-  if (!start || start.modelsRemaining <= 0) {
-    return [];
-  }
-
-  const queue = [start.id];
-  const seen = new Set<string>();
-  while (queue.length > 0) {
-    const unitId = queue.shift();
-    if (!unitId || seen.has(unitId)) {
-      continue;
-    }
-    const unit = state.units[unitId];
-    if (!unit || unit.modelsRemaining <= 0) {
-      continue;
-    }
-    seen.add(unitId);
-    for (const engagedId of unit.engagedWith) {
-      const engaged = state.units[engagedId];
-      if (!engaged || engaged.modelsRemaining <= 0 || engaged.ownerId === unit.ownerId || seen.has(engaged.id)) {
-        continue;
-      }
-      queue.push(engaged.id);
-    }
-  }
-
-  return Array.from(seen).sort((a, b) => a.localeCompare(b));
 }
 
 function sideModelIds(state: GameState, unitIds: string[]): string[] {
@@ -1752,7 +1729,8 @@ function firstAliveEnemyInIds(state: GameState, sourceUnit: UnitState, enemyUnit
     if (!enemy || enemy.modelsRemaining <= 0 || enemy.ownerId === sourceUnit.ownerId) {
       continue;
     }
-    const d = minModelEdgeDistance(sourceUnit, enemy);
+    const enemyGroup = chargeTargetGroupUnit(state, enemy.id) ?? enemy;
+    const d = minModelEdgeDistance(sourceUnit, enemyGroup);
     if (d < bestDistance - 1e-6 || (Math.abs(d - bestDistance) <= 1e-6 && (best === null || enemy.id.localeCompare(best.id) < 0))) {
       best = enemy;
       bestDistance = d;
@@ -2673,8 +2651,11 @@ function firstChargedEnemyForReaction(state: GameState, defender: UnitState): Un
         Boolean(enemy && enemy.modelsRemaining > 0 && enemy.ownerId !== defender.ownerId && enemy.status.hasCharged)
     )
     .sort((a, b) => {
-      const da = minModelEdgeDistance(defender, a);
-      const db = minModelEdgeDistance(defender, b);
+      const defenderGroup = chargeTargetGroupUnit(state, defender.id) ?? defender;
+      const aGroup = chargeTargetGroupUnit(state, a.id) ?? a;
+      const bGroup = chargeTargetGroupUnit(state, b.id) ?? b;
+      const da = minModelEdgeDistance(defenderGroup, aGroup);
+      const db = minModelEdgeDistance(defenderGroup, bGroup);
       if (Math.abs(da - db) > 1e-6) {
         return da - db;
       }
@@ -2698,9 +2679,11 @@ function resolveDefenderReactionSubphase(state: GameState, events: Event[]): voi
       continue;
     }
     const from = { ...liveDefender.pos };
-    const reactionMove = resolveChargePerModel(state, liveDefender, toward, MAX_DEFENDER_REACTION_DISTANCE_INCHES, {
+    const targetGroup = chargeTargetGroupUnit(state, toward.id) ?? toward;
+    const lockTargetUnitIds = expandUnitIdsWithJoinedGroupMembers(state, liveDefender.engagedWith);
+    const reactionMove = resolveChargePerModel(state, liveDefender, targetGroup, MAX_DEFENDER_REACTION_DISTANCE_INCHES, {
       moveOnlyModelsNotInBaseContact: true,
-      baseContactLockTargetUnitIds: liveDefender.engagedWith
+      baseContactLockTargetUnitIds: lockTargetUnitIds
     });
     const reactedDefender = reactionMove.moved;
     state.units[liveDefender.id] = reactedDefender;
@@ -4198,7 +4181,7 @@ export function applyAction(state: GameState, action: Action, rng: RulesRng): Ac
     );
 
     if (!hasExtendedPending) {
-      const combatUnitIds = combatComponentUnitIds(nextState, attacker.id);
+      const combatUnitIds = assaultCombatUnitIds(nextState, attacker.id);
       const attackerSideUnitIds = combatUnitIds
         .filter((unitId) => {
           const unit = nextState.units[unitId];

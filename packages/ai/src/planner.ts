@@ -1,6 +1,7 @@
-import { isActionLegal, type Action, type GameState, type UnitState } from "@aobr/rules-core";
+import { chargeTargetGroupUnit, isActionLegal, type Action, type GameState, type UnitState } from "@aobr/rules-core";
 
 const FULL_MOVE_INCHES = 5.99999;
+const MAX_CHARGE_DISTANCE_INCHES = 6;
 const CONSOLIDATION_ANGLE_OFFSETS_DEGREES = [0, 18, -18, 36, -36];
 const MOVEMENT_ANGLE_OFFSETS_DEGREES = [0, 20, -20, 40, -40];
 const MOVEMENT_STEP_FACTORS = [1, 0.8, 0.6, 0.4, 0.2];
@@ -83,8 +84,16 @@ function resolveJoinedHostUnitId(state: GameState, requestedUnitId: string): str
 function nearestEnemy(state: GameState, unit: UnitState): UnitState | null {
   let best: UnitState | null = null;
   let bestDistance = Number.POSITIVE_INFINITY;
-  for (const enemy of livingEnemyUnits(state, unit.ownerId)) {
-    const d = distance(unit.pos, enemy.pos);
+  const enemyTargets = Array.from(
+    new Map(
+      livingEnemyUnits(state, unit.ownerId).map((enemy) => {
+        const grouped = chargeTargetGroupUnit(state, enemy.id) ?? enemy;
+        return [grouped.id, grouped] as const;
+      })
+    ).values()
+  );
+  for (const enemy of enemyTargets) {
+    const d = minModelEdgeDistanceBetweenUnits(unit, enemy);
     if (d < bestDistance - 1e-6 || (Math.abs(d - bestDistance) <= 1e-6 && (best === null || enemy.id.localeCompare(best.id) < 0))) {
       best = enemy;
       bestDistance = d;
@@ -94,10 +103,12 @@ function nearestEnemy(state: GameState, unit: UnitState): UnitState | null {
 }
 
 function eligibleIndependentCharacterHost(unit: UnitState, ownerId: string): boolean {
+  const infantryLike = unit.toughnessBase === undefined;
   return (
     unit.ownerId === ownerId &&
     unit.modelsRemaining > 1 &&
     !unit.isIndependentCharacter &&
+    infantryLike &&
     !unit.vehicleState &&
     !unit.status.fallingBack &&
     !unit.status.locked
@@ -124,6 +135,86 @@ function legalAction(state: GameState, action: Action): Action | null {
   return isActionLegal(state, action).ok ? action : null;
 }
 
+function weaponForModel(unit: UnitState, model: UnitState["models"][number]): UnitState["weapon"] {
+  return model.rangedWeapon ?? unit.weapon;
+}
+
+function modelStrengthForMelee(unit: UnitState, model: UnitState["models"][number]): number {
+  const base = model.strength ?? unit.strength;
+  const melee = model.meleeWeapon;
+  if (!melee) {
+    return base;
+  }
+  const multiplied = melee.strengthMultiplier ? base * melee.strengthMultiplier : base;
+  return multiplied + (melee.strengthBonus ?? 0);
+}
+
+function modelEdgeDistance(model: UnitState["models"][number], target: UnitState["models"][number]): number {
+  return Math.max(0, distance(model.pos, target.pos) - (model.baseRadius + target.baseRadius));
+}
+
+function minModelEdgeDistanceBetweenUnits(attacker: UnitState, target: UnitState): number {
+  if (attacker.models.length === 0 || target.models.length === 0) {
+    return Math.max(0, distance(attacker.pos, target.pos) - (attacker.radius + target.radius));
+  }
+  let best = Number.POSITIVE_INFINITY;
+  for (const attackerModel of attacker.models) {
+    for (const targetModel of target.models) {
+      const d = modelEdgeDistance(attackerModel, targetModel);
+      if (d < best) {
+        best = d;
+      }
+    }
+  }
+  return best;
+}
+
+function canShootAllModelWeaponsAtTarget(unit: UnitState, target: UnitState): boolean {
+  if (unit.models.length === 0) {
+    return false;
+  }
+  for (const model of unit.models) {
+    const weapon = weaponForModel(unit, model);
+    const d = target.models.length > 0 ? Math.min(...target.models.map((targetModel) => modelEdgeDistance(model, targetModel))) : distance(model.pos, target.pos);
+    if (d > weapon.range + 1e-6) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function shouldHoldPositionForShooting(unit: UnitState, enemy: UnitState): boolean {
+  const chargeReach = FULL_MOVE_INCHES + MAX_CHARGE_DISTANCE_INCHES;
+  const edgeDistance = minModelEdgeDistanceBetweenUnits(unit, enemy);
+  if (edgeDistance <= chargeReach + 1e-6) {
+    return false;
+  }
+  return canShootAllModelWeaponsAtTarget(unit, enemy);
+}
+
+function chooseTowardMoveAction(
+  state: GameState,
+  unit: UnitState,
+  toward: UnitState,
+  actionType: "MoveUnit" | "ResolveAdvance",
+  maxDistance: number
+): Action | null {
+  for (const factor of MOVEMENT_STEP_FACTORS) {
+    const step = maxDistance * factor;
+    for (const offset of MOVEMENT_ANGLE_OFFSETS_DEGREES) {
+      const to = clampToBoard(state, pointTowardWithOffset(unit.pos, toward.pos, step, offset));
+      const action =
+        actionType === "MoveUnit"
+          ? legalAction(state, { type: "MoveUnit", unitId: unit.id, to })
+          : legalAction(state, { type: "ResolveAdvance", unitId: unit.id, to });
+      if (action) {
+        return action;
+      }
+    }
+  }
+  return null;
+}
+
 function chooseIndependentCharacterApproachAction(state: GameState, playerId: string): AiDecision | null {
   for (const unit of livingFriendlyUnits(state, playerId)) {
     if (!unit.isIndependentCharacter || unit.joinedToUnitId || unit.status.hasMoved || unit.status.fallingBack || unit.status.locked) {
@@ -134,15 +225,9 @@ function chooseIndependentCharacterApproachAction(state: GameState, playerId: st
       continue;
     }
 
-    for (const factor of MOVEMENT_STEP_FACTORS) {
-      const step = FULL_MOVE_INCHES * factor;
-      for (const offset of MOVEMENT_ANGLE_OFFSETS_DEGREES) {
-        const to = clampToBoard(state, pointTowardWithOffset(unit.pos, host.pos, step, offset));
-        const action = legalAction(state, { type: "MoveUnit", unitId: unit.id, to });
-        if (action) {
-          return { action, reason: `${unit.name} moves toward ${host.name} to join.` };
-        }
-      }
+    const action = chooseTowardMoveAction(state, unit, host, "MoveUnit", FULL_MOVE_INCHES);
+    if (action && action.type === "MoveUnit") {
+      return { action, reason: `${unit.name} moves toward ${host.name} to join.` };
     }
   }
   return null;
@@ -150,22 +235,19 @@ function chooseIndependentCharacterApproachAction(state: GameState, playerId: st
 
 function chooseMovementAction(state: GameState, playerId: string): AiDecision | null {
   for (const unit of livingFriendlyUnits(state, playerId)) {
-    if (unit.status.hasMoved || unit.status.fallingBack || unit.status.locked) {
+    if (unit.status.hasMoved || unit.status.fallingBack || unit.status.locked || (unit.isIndependentCharacter && !unit.joinedToUnitId)) {
       continue;
     }
     const enemy = nearestEnemy(state, unit);
     if (!enemy) {
       continue;
     }
-    for (const factor of MOVEMENT_STEP_FACTORS) {
-      const step = FULL_MOVE_INCHES * factor;
-      for (const offset of MOVEMENT_ANGLE_OFFSETS_DEGREES) {
-        const to = clampToBoard(state, pointTowardWithOffset(unit.pos, enemy.pos, step, offset));
-        const action = legalAction(state, { type: "MoveUnit", unitId: unit.id, to });
-        if (action) {
-          return { action, reason: `Advance ${unit.name} toward ${enemy.name}.` };
-        }
-      }
+    if (shouldHoldPositionForShooting(unit, enemy)) {
+      continue;
+    }
+    const action = chooseTowardMoveAction(state, unit, enemy, "MoveUnit", FULL_MOVE_INCHES);
+    if (action && action.type === "MoveUnit") {
+      return { action, reason: `Advance ${unit.name} toward ${enemy.name}.` };
     }
   }
   return null;
@@ -174,7 +256,7 @@ function chooseMovementAction(state: GameState, playerId: string): AiDecision | 
 function chooseIndependentCharacterJoinAction(state: GameState, playerId: string): AiDecision | null {
   let best: ScoredAction | null = null;
   const friendlies = livingFriendlyUnits(state, playerId);
-  const possibleHosts = friendlies.filter((unit) => !unit.isIndependentCharacter);
+  const possibleHosts = friendlies.filter((unit) => eligibleIndependentCharacterHost(unit, playerId));
   for (const ic of friendlies) {
     if (!ic.isIndependentCharacter || ic.joinedToUnitId) {
       continue;
@@ -217,15 +299,9 @@ function chooseAdvanceResolveAction(state: GameState, unit: UnitState, maxDistan
     return null;
   }
 
-  for (const factor of MOVEMENT_STEP_FACTORS) {
-    const step = maxDistance * factor;
-    for (const offset of MOVEMENT_ANGLE_OFFSETS_DEGREES) {
-      const to = clampToBoard(state, pointTowardWithOffset(unit.pos, enemy.pos, step, offset));
-      const action = legalAction(state, { type: "ResolveAdvance", unitId: unit.id, to });
-      if (action) {
-        return { action, reason: `${unit.name} advances toward ${enemy.name}.` };
-      }
-    }
+  const action = chooseTowardMoveAction(state, unit, enemy, "ResolveAdvance", maxDistance);
+  if (action && action.type === "ResolveAdvance") {
+    return { action, reason: `${unit.name} advances toward ${enemy.name}.` };
   }
   return null;
 }
@@ -234,6 +310,70 @@ interface ScoredAction {
   action: Action;
   score: number;
   reason: string;
+}
+
+function toHitChance(ballisticSkill: number): number {
+  const threshold = Math.min(6, Math.max(2, 7 - ballisticSkill));
+  return Math.max(0, Math.min(1, (7 - threshold) / 6));
+}
+
+function toWoundChance(strength: number, toughness: number): number {
+  let threshold = 4;
+  if (strength >= toughness * 2) {
+    threshold = 2;
+  } else if (strength > toughness) {
+    threshold = 3;
+  } else if (strength * 2 <= toughness) {
+    threshold = 6;
+  } else if (strength < toughness) {
+    threshold = 5;
+  }
+  return Math.max(0, Math.min(1, (7 - threshold) / 6));
+}
+
+function shotCount(weapon: UnitState["weapon"], hasMoved: boolean, distanceInches: number, vehicleState?: UnitState["vehicleState"]): number {
+  if (distanceInches > weapon.range + 1e-6) {
+    return 0;
+  }
+  if (weapon.type === "rapid_fire") {
+    if (distanceInches <= 12 + 1e-6) {
+      return 2;
+    }
+    return vehicleState ? 1 : hasMoved ? 0 : 1;
+  }
+  if (weapon.type === "heavy") {
+    return vehicleState ? weapon.shots : hasMoved ? 0 : weapon.shots;
+  }
+  return weapon.shots;
+}
+
+function shootingEffectivenessScore(attacker: UnitState, target: UnitState): number {
+  const targetArmorValue = target.vehicleState
+    ? (target.vehicleState.isWalker ? target.vehicleArmor?.front : target.vehicleArmor?.rear) ?? null
+    : null;
+  let expectedDamage = 0;
+
+  for (const model of attacker.models) {
+    const weapon = weaponForModel(attacker, model);
+    const modelDistance =
+      target.models.length > 0 ? Math.min(...target.models.map((targetModel) => modelEdgeDistance(model, targetModel))) : distance(model.pos, target.pos);
+    const shots = shotCount(weapon, attacker.status.hasMoved, modelDistance, attacker.vehicleState);
+    if (shots <= 0) {
+      continue;
+    }
+    const hitChance = toHitChance(model.ballisticSkill ?? attacker.ballisticSkill);
+    if (targetArmorValue !== null) {
+      const perHitDamageChance = Math.max(0, Math.min(1, (weapon.strength + 6 - targetArmorValue + 1) / 6));
+      expectedDamage += shots * hitChance * perHitDamageChance;
+      continue;
+    }
+    const woundChance = toWoundChance(weapon.strength, target.toughness);
+    const armorSaveSuccessChance = weapon.ap <= target.armorSave ? 0 : Math.max(0, Math.min(1, (7 - target.armorSave) / 6));
+    const unsavedChance = 1 - armorSaveSuccessChance;
+    expectedDamage += shots * hitChance * woundChance * unsavedChance;
+  }
+
+  return expectedDamage;
 }
 
 function chooseShootingDeclareAction(state: GameState, playerId: string): AiDecision | null {
@@ -246,7 +386,8 @@ function chooseShootingDeclareAction(state: GameState, playerId: string): AiDeci
         continue;
       }
       const d = distance(attacker.pos, target.pos);
-      const score = target.modelsRemaining * 100 - d;
+      const effectiveness = shootingEffectivenessScore(attacker, target);
+      const score = effectiveness * 1000 + target.modelsRemaining * 5 - d;
       const candidate: ScoredAction = {
         action,
         score,
@@ -276,8 +417,23 @@ function chooseAssaultDeclareAction(state: GameState, playerId: string): AiDecis
       })
     ).values()
   );
+  const canDamageVehicleInMelee = (charger: UnitState, target: UnitState): boolean => {
+    const armor = target.vehicleState?.isWalker ? target.vehicleArmor?.front : target.vehicleArmor?.rear;
+    if (!armor) {
+      return true;
+    }
+    for (const model of charger.models) {
+      if (modelStrengthForMelee(charger, model) + 6 >= armor) {
+        return true;
+      }
+    }
+    return false;
+  };
   for (const charger of livingFriendlyUnits(state, playerId)) {
     for (const target of enemyTargets) {
+      if (target.vehicleState && !canDamageVehicleInMelee(charger, target)) {
+        continue;
+      }
       const action: Action = { type: "DeclareCharge", chargerId: charger.id, targetId: target.id };
       if (!isActionLegal(state, action).ok) {
         continue;
@@ -418,9 +574,9 @@ export function chooseAiAction(state: GameState, playerId: string): AiDecision |
 
   if (state.phase === "movement") {
     return (
+      chooseMovementAction(state, playerId) ??
       chooseIndependentCharacterJoinAction(state, playerId) ??
       chooseIndependentCharacterApproachAction(state, playerId) ??
-      chooseMovementAction(state, playerId) ??
       chooseEndPhase(state)
     );
   }

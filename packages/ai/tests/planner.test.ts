@@ -238,16 +238,18 @@ describe("chooseAiAction", () => {
     expectLegal(state, decision.action);
   });
 
-  test("movement phase chooses join for a legal independent character join", () => {
+  test("movement phase moves IC host unit before attempting join", () => {
     const state = createInitialState(172);
     state.activePlayerId = "player-1";
     setUnitPosition(state, "unit-1", { x: 7.8, y: 10.9 });
 
     const decision = chooseAiAction(state, "player-1");
-    expect(decision?.action).toEqual({ type: "JoinIndependentCharacter", icUnitId: "unit-1", unitId: "unit-2" });
-    if (decision) {
-      expectLegal(state, decision.action);
+    expect(decision?.action.type).toBe("MoveUnit");
+    if (!decision || decision.action.type !== "MoveUnit") {
+      throw new Error("Expected MoveUnit decision.");
     }
+    expect(decision.action.unitId).toBe("unit-2");
+    expectLegal(state, decision.action);
   });
 
   test("movement phase moves unjoined IC toward nearest eligible infantry host", () => {
@@ -257,6 +259,9 @@ describe("chooseAiAction", () => {
     setUnitPosition(state, "unit-2", { x: 20, y: 8 });
     setUnitPosition(state, "unit-3", { x: 9, y: 20 });
     setUnitPosition(state, "unit-4", { x: 30, y: 30 });
+    state.units["unit-2"]!.status.hasMoved = true;
+    state.units["unit-5"]!.status.hasMoved = true;
+    state.units["unit-6"]!.status.hasMoved = true;
 
     const decision = chooseAiAction(state, "player-1");
     expect(decision?.action.type).toBe("MoveUnit");
@@ -309,6 +314,108 @@ describe("chooseAiAction", () => {
       throw new Error("Expected DeclareCharge decision.");
     }
     expect(decision.action.targetId).toBe("unit-3");
+    expectLegal(state, decision.action);
+  });
+
+  test("assault charge skips vehicles that cannot be damaged in melee", () => {
+    const state = createInitialState(180);
+    state.phase = "assault";
+    state.assaultSubphase = "charge";
+    state.activePlayerId = "player-2";
+
+    setUnitPosition(state, "unit-3", { x: 11.5, y: 18 });
+    for (const unitId of ["unit-1", "unit-2", "unit-5"] as const) {
+      state.units[unitId]!.models = [];
+      state.units[unitId]!.modelsRemaining = 0;
+    }
+    state.units["unit-4"]!.models = [];
+    state.units["unit-4"]!.modelsRemaining = 0;
+    state.units["unit-7"]!.models = [];
+    state.units["unit-7"]!.modelsRemaining = 0;
+    state.units["unit-8"]!.models = [];
+    state.units["unit-8"]!.modelsRemaining = 0;
+
+    const decision = chooseAiAction(state, "player-2");
+    expect(decision?.action.type).toBe("EndPhase");
+    if (decision) {
+      expectLegal(state, decision.action);
+    }
+  });
+
+  test("movement phase holds position when full unit can shoot but cannot reach charge this turn", () => {
+    const state = createInitialState(181);
+    state.activePlayerId = "player-1";
+
+    for (const unitId of ["unit-1", "unit-2", "unit-6"] as const) {
+      state.units[unitId]!.models = [];
+      state.units[unitId]!.modelsRemaining = 0;
+    }
+    setUnitPosition(state, "unit-5", { x: 5, y: 18 });
+    setUnitPosition(state, "unit-3", { x: 24, y: 18 });
+    for (const enemyId of ["unit-4", "unit-7", "unit-8"] as const) {
+      state.units[enemyId]!.models = [];
+      state.units[enemyId]!.modelsRemaining = 0;
+    }
+
+    const decision = chooseAiAction(state, "player-1");
+    expect(decision?.action.type).toBe("EndPhase");
+    if (decision) {
+      expectLegal(state, decision.action);
+    }
+  });
+
+  test("movement phase accounts for joined IC model proximity when deciding to hold for shooting", () => {
+    const state = createInitialState(183);
+    state.activePlayerId = "player-1";
+
+    for (const unitId of ["unit-1", "unit-5", "unit-6"] as const) {
+      state.units[unitId]!.models = [];
+      state.units[unitId]!.modelsRemaining = 0;
+    }
+    for (const unitId of ["unit-7", "unit-8"] as const) {
+      state.units[unitId]!.models = [];
+      state.units[unitId]!.modelsRemaining = 0;
+    }
+
+    setUnitPosition(state, "unit-2", { x: 5, y: 10 });
+    setUnitPosition(state, "unit-3", { x: 20, y: 10 });
+    setUnitPosition(state, "unit-4", { x: 15.2, y: 10 });
+    state.units["unit-4"]!.joinedToUnitId = "unit-3";
+    state.units["unit-4"]!.selectionLockedToHostUntilMovement = true;
+    state.units["unit-3"]!.joinedIndependentCharacterIds = ["unit-4"];
+
+    const decision = chooseAiAction(state, "player-1");
+    expect(decision?.action.type).toBe("MoveUnit");
+    if (!decision || decision.action.type !== "MoveUnit") {
+      throw new Error("Expected MoveUnit decision.");
+    }
+    expect(decision.action.unitId).toBe("unit-2");
+    expectLegal(state, decision.action);
+  });
+
+  test("shooting target selection prioritizes AP effectiveness against armor", () => {
+    const state = createInitialState(182);
+    state.phase = "shooting";
+    state.activePlayerId = "player-2";
+
+    for (const allyId of ["unit-3", "unit-4", "unit-7"] as const) {
+      state.units[allyId]!.status.hasShot = true;
+    }
+    for (const enemyId of ["unit-1", "unit-6"] as const) {
+      state.units[enemyId]!.models = [];
+      state.units[enemyId]!.modelsRemaining = 0;
+    }
+    setUnitPosition(state, "unit-8", { x: 18, y: 5 });
+    setUnitPosition(state, "unit-2", { x: 10, y: 6 });
+    setUnitPosition(state, "unit-5", { x: 10, y: 10 });
+
+    const decision = chooseAiAction(state, "player-2");
+    expect(decision?.action.type).toBe("DeclareShooting");
+    if (!decision || decision.action.type !== "DeclareShooting") {
+      throw new Error("Expected DeclareShooting decision.");
+    }
+    expect(decision.action.attackerId).toBe("unit-8");
+    expect(decision.action.targetId).toBe("unit-2");
     expectLegal(state, decision.action);
   });
 

@@ -32,3 +32,6 @@ Thumbs.db
 
 # Local agent input (do not commit)
 input/
+
+# Project docs may contain copyrighted rule material (do not commit)
+docs/
