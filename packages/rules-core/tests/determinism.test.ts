@@ -3615,6 +3615,28 @@ describe("determinism", () => {
     expect(result.nextState.units["unit-3"]?.pos).toEqual(to);
   });
 
+  test("ConsolidateUnit no-op remains legal even if current position is overlapped", () => {
+    const rng = createRng(311);
+    const state = createInitialState(311);
+    state.phase = "assault";
+    state.activePlayerId = "player-1";
+    state.pendingConsolidation = { unitId: "unit-1", maxDistance: 3 };
+    const unit1 = state.units["unit-1"];
+    const unit3 = state.units["unit-3"];
+    if (!unit1 || !unit3) {
+      throw new Error("Expected unit-1 and unit-3 to exist.");
+    }
+    setUnitPos(state, "unit-3", { ...unit1.pos });
+
+    const noOp = { type: "ConsolidateUnit", unitId: "unit-1", to: { ...unit1.pos } } as const;
+    expect(isActionLegal(state, noOp).ok).toBe(true);
+
+    const result = applyAction(state, noOp, rng);
+    expect(result.events.some((event) => event.type === "Consolidated")).toBe(true);
+    expect(result.nextState.pendingConsolidation).toBe(null);
+    expect(result.nextState.units["unit-1"]?.pos).toEqual(unit1.pos);
+  });
+
   test("locked engaged unit can resolve melee without pending charge context", () => {
     const rng = createRng(23);
     let state = createInitialState(23);

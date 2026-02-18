@@ -1033,6 +1033,9 @@ export function isActionLegal(state: GameState, action: Action): ActionLegalResu
     if (d > pending.maxDistance) {
       return { ok: false, reason: `Consolidation exceeds ${pending.maxDistance}" maximum.` };
     }
+    if (d <= 1e-6) {
+      return { ok: true };
+    }
     const overlapCheck = validateNoOverlapAndEnemyGap(state, action.unitId, action.to, false);
     if (!overlapCheck.ok) {
       return overlapCheck;

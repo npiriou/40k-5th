@@ -863,7 +863,9 @@ export function App() {
         return;
       }
       if (!response.decision) {
-        setAiStatus("AI found no action.");
+        setAiStatus("AI found no action; retrying...");
+        aiNextActionAtRef.current = Math.max(aiNextActionAtRef.current, Date.now() + 120);
+        armAiCooldownWake();
         return;
       }
       applyAiDecision(response.decision);
